@@ -21,19 +21,17 @@ pub fn for_each_chunk<T: Send>(
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
     let chunk_len = chunk_len.max(1);
-    if cfg!(target_family = "wasm") || data.len() <= chunk_len {
-        for (index, chunk) in data.chunks_mut(chunk_len).enumerate() {
-            f(index, chunk);
-        }
-        return;
-    }
     #[cfg(not(target_family = "wasm"))]
-    {
+    if data.len() > chunk_len {
         let f = &f;
         std::thread::scope(|scope| {
             for (index, chunk) in data.chunks_mut(chunk_len).enumerate() {
                 scope.spawn(move || f(index, chunk));
             }
         });
+        return;
+    }
+    for (index, chunk) in data.chunks_mut(chunk_len).enumerate() {
+        f(index, chunk);
     }
 }
