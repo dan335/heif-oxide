@@ -4,6 +4,13 @@
 
 ### Added
 
+- Embedded-thumbnail decoding. `decode_thumbnail(data, min_long_edge)`
+  decodes the smallest `thmb` thumbnail of the primary image whose longer
+  side is at least `min_long_edge`, display-ready like `decode_bytes` (its
+  own crop, orientation, colour and alpha applied), or returns `Ok(None)`
+  so the caller can fall back to a full decode. `decode_thumbnail_with`
+  takes `Limits`; `thumbnails(data)` lists them without decoding. On a
+  24 MP iPhone photo the 312×416 thumbnail decodes in about 7 ms.
 - 4:4:4 decoding. The colour pipeline, grid canvas and tile blit follow the
   stream's chroma format, so 4:4:4 pictures and grids of 4:4:4 tiles decode
   with one chroma sample per pixel. 4:2:2 is still rejected with a clear

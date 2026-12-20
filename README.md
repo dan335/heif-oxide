@@ -26,6 +26,22 @@ let metadata = heif_oxide::read_metadata(&data)?;
 println!("{}x{}, {}-bit", metadata.width, metadata.height, metadata.bit_depth);
 ```
 
+For previews, decode the embedded thumbnail instead of the full picture.
+iPhone photos carry a 312×416 thumbnail that decodes in about 7 ms, against
+about 350 ms for the 24-megapixel picture. `decode_thumbnail` picks the
+smallest thumbnail whose longer side is at least the size you ask for, and
+returns `None` when there is none, so you can fall back to a full decode:
+
+```rust
+let preview = match heif_oxide::decode_thumbnail(&data, 256)? {
+    Some(thumbnail) => thumbnail,          // stored size, not resampled
+    None => heif_oxide::decode_bytes(&data)?,
+};
+```
+
+`thumbnails(&data)` lists them (size, bit depth, alpha, colour) without
+decoding.
+
 ## Decode limits
 
 `decode_bytes` and `decode_file` use `Limits::default()`. Use
@@ -77,6 +93,7 @@ non-exhaustive, so downstream matches need a wildcard arm.
 | BT.601 / BT.709 / BT.2020 matrices, full & limited range | ✅ |
 | Colour signalling from `colr` nclx, else the HEVC bitstream (SPS VUI) | ✅ iPhone photos carry only the latter |
 | Display P3 → sRGB conversion (iPhone default) | ✅ linear-light 3×3 |
+| Embedded thumbnails (`thmb`) | ✅ `decode_thumbnail`, with the thumbnail's own orientation and colour |
 | Alpha auxiliary images | ⚠️ only when 4:2:0- or 4:4:4-coded (monochrome alpha needs a 4:0:0 decoder) |
 | `idat`-stored payloads, multi-extent items | ✅ |
 | `wasm32` targets | ✅ builds; decodes on a single thread there |

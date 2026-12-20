@@ -25,6 +25,10 @@
 //! [`read_metadata`] returns the dimensions, bit depth, alpha presence and
 //! colour information without decoding any pixels.
 //!
+//! For previews, [`decode_thumbnail`] decodes the file's embedded thumbnail
+//! (312×416 on iPhone photos, a few milliseconds) when it is large enough,
+//! and [`thumbnails`] lists the thumbnails without decoding them.
+//!
 //! ## Untrusted input
 //!
 //! Every decode runs under resource [`Limits`]: pixel counts (checked against
@@ -221,73 +225,7 @@ pub fn decode_file<P: AsRef<Path>>(path: P) -> Result<DecodedImage, HeifError> {
 /// Read basic image metadata without decoding the HEVC pixel data.
 pub fn read_metadata(data: &[u8]) -> Result<ImageMetadata, HeifError> {
     let container = boxes::parse(data)?;
-    let primary = container.primary_item;
-    check_essential_properties(&container, primary)?;
-
-    let (mut width, mut height) = declared_image_size(&container, primary)?;
-    for (_, property) in container.item_properties(primary) {
-        match property {
-            Property::Clap {
-                width_n,
-                width_d,
-                height_n,
-                height_d,
-                ..
-            } => {
-                if *width_d == 0 || *height_d == 0 {
-                    return Err(HeifError::Invalid(
-                        "clean aperture has a zero denominator".into(),
-                    ));
-                }
-                let crop_width = (f64::from(*width_n) / f64::from(*width_d)).round() as u32;
-                let crop_height = (f64::from(*height_n) / f64::from(*height_d)).round() as u32;
-                if crop_width == 0 || crop_height == 0 || crop_width > width || crop_height > height
-                {
-                    return Err(HeifError::Invalid(format!(
-                        "clean aperture {crop_width}x{crop_height} outside image {width}x{height}"
-                    )));
-                }
-                width = crop_width;
-                height = crop_height;
-            }
-            Property::Irot { angle } if angle % 2 == 1 => {
-                std::mem::swap(&mut width, &mut height);
-            }
-            _ => {}
-        }
-    }
-
-    let coded_item = match container.items.get(&primary) {
-        Some(info) if &info.item_type == b"hvc1" => primary,
-        Some(info) if &info.item_type == b"grid" => container
-            .referenced_items(primary, b"dimg")
-            .into_iter()
-            .next()
-            .ok_or_else(|| HeifError::Invalid("grid has no tile references".into()))?,
-        Some(info) => {
-            return Err(HeifError::UnsupportedCodec(bytes::fourcc_str(
-                info.item_type,
-            )))
-        }
-        None => return Err(HeifError::Invalid(format!("item {primary} not in iinf"))),
-    };
-    check_essential_properties(&container, coded_item)?;
-    let bit_depth = container
-        .find_property(coded_item, |property| match property {
-            Property::HvcC(record) => Some(hevc::hvcc_bit_depth(record)),
-            _ => None,
-        })
-        .ok_or_else(|| {
-            HeifError::Invalid(format!("coded item {coded_item} has no hvcC property"))
-        })??;
-
-    Ok(ImageMetadata {
-        width,
-        height,
-        bit_depth,
-        has_alpha: find_alpha_item(&container, primary).is_some(),
-        color: collect_color_info(&container, primary),
-    })
+    item_metadata(&container, container.primary_item)
 }
 
 /// Decode a HEIF/HEIC file already in memory, with [`Limits::default`].
@@ -301,9 +239,114 @@ pub fn decode_bytes(data: &[u8]) -> Result<DecodedImage, HeifError> {
 /// and orientation. HEVC memory limits apply per picture, not to total memory.
 pub fn decode_bytes_with(data: &[u8], limits: &Limits) -> Result<DecodedImage, HeifError> {
     let container = boxes::parse_with_limits(data, limits.max_item_payload_bytes)?;
+    decode_image_item(&container, container.primary_item, limits)
+}
+
+/// List the primary image's embedded thumbnails, smallest first, without
+/// decoding any pixels.
+///
+/// Each entry describes a thumbnail as [`decode_thumbnail`] would return it:
+/// display size after the thumbnail's own crop and orientation, bit depth,
+/// alpha and colour. Thumbnails this crate cannot decode (another codec, an
+/// unknown essential property, a malformed item) are left out. A file with
+/// no thumbnails gives an empty list.
+pub fn thumbnails(data: &[u8]) -> Result<Vec<ImageMetadata>, HeifError> {
+    let container = boxes::parse(data)?;
+    Ok(thumbnail_candidates(&container)
+        .into_iter()
+        .map(|(_, metadata)| metadata)
+        .collect())
+}
+
+/// Decode the smallest embedded thumbnail whose longer side is at least
+/// `min_long_edge` pixels, with [`Limits::default`].
+///
+/// iPhone photos carry a small thumbnail (a few hundred pixels across) that
+/// decodes in a few milliseconds, against hundreds of milliseconds for the
+/// full 12–48 MP picture. The result is display-ready like [`decode_bytes`]:
+/// sRGB, with the thumbnail's own orientation applied, so it matches the
+/// primary image's orientation.
+///
+/// Returns `Ok(None)` when no thumbnail is large enough, or when none can be
+/// decoded; decode the full image with [`decode_bytes`] then, and scale it
+/// down yourself. No resampling is done here: a thumbnail comes back at its
+/// stored size, which may be larger than `min_long_edge`.
+///
+/// ```no_run
+/// let data = std::fs::read("photo.heic").unwrap();
+/// let preview = match heif_oxide::decode_thumbnail(&data, 256).unwrap() {
+///     Some(thumbnail) => thumbnail,
+///     None => heif_oxide::decode_bytes(&data).unwrap(),
+/// };
+/// ```
+pub fn decode_thumbnail(
+    data: &[u8],
+    min_long_edge: u32,
+) -> Result<Option<DecodedImage>, HeifError> {
+    decode_thumbnail_with(data, min_long_edge, &Limits::default())
+}
+
+/// [`decode_thumbnail`] with caller-supplied resource limits.
+///
+/// A thumbnail that exceeds a limit is passed over like any other thumbnail
+/// that fails to decode; the next larger one is tried.
+pub fn decode_thumbnail_with(
+    data: &[u8],
+    min_long_edge: u32,
+    limits: &Limits,
+) -> Result<Option<DecodedImage>, HeifError> {
+    let container = boxes::parse_with_limits(data, limits.max_item_payload_bytes)?;
+    for (item_id, metadata) in thumbnail_candidates(&container) {
+        if metadata.width.max(metadata.height) < min_long_edge {
+            continue;
+        }
+        if let Ok(image) = decode_image_item(&container, item_id, limits) {
+            return Ok(Some(image));
+        }
+    }
+    Ok(None)
+}
+
+/// Thumbnails of the primary item (`thmb` references pointing at it) that
+/// look decodable, with their metadata, smallest first.
+fn thumbnail_candidates(container: &Container<'_>) -> Vec<(u32, ImageMetadata)> {
     let primary = container.primary_item;
+    let mut seen = HashSet::new();
+    let mut candidates: Vec<(u32, ImageMetadata)> = container
+        .references
+        .iter()
+        .filter(|reference| {
+            &reference.ref_type == b"thmb"
+                && reference.from_item != primary
+                && reference.to_items.contains(&primary)
+        })
+        .map(|reference| reference.from_item)
+        .filter(|&item_id| seen.insert(item_id))
+        .filter_map(|item_id| {
+            item_metadata(container, item_id)
+                .ok()
+                .map(|metadata| (item_id, metadata))
+        })
+        .collect();
+    candidates.sort_by_key(|(item_id, metadata)| {
+        (
+            metadata.width.max(metadata.height),
+            u64::from(metadata.width) * u64::from(metadata.height),
+            *item_id,
+        )
+    });
+    candidates
+}
+
+/// Decode one image item (the primary item or a thumbnail) to display-ready
+/// sRGB, applying its own transforms, colour description and alpha.
+fn decode_image_item(
+    container: &Container<'_>,
+    item_id: u32,
+    limits: &Limits,
+) -> Result<DecodedImage, HeifError> {
     let transforms: Vec<Property> = container
-        .item_properties(primary)
+        .item_properties(item_id)
         .filter(|(_, property)| {
             matches!(
                 property,
@@ -314,28 +357,28 @@ pub fn decode_bytes_with(data: &[u8], limits: &Limits) -> Result<DecodedImage, H
         .collect();
     if transforms.len() > MAX_TRANSFORMS {
         return Err(HeifError::Invalid(format!(
-            "image item {primary} has {} transforms; maximum is {MAX_TRANSFORMS}",
+            "image item {item_id} has {} transforms; maximum is {MAX_TRANSFORMS}",
             transforms.len()
         )));
     }
-    // Decode the primary item to a YUV canvas (assembling grid tiles), plus
+    // Decode the item to a YUV canvas (assembling grid tiles), plus
     // the declared output size the canvas is cropped to.
-    let (yuv, out_w, out_h) = decode_item_yuv(&container, primary, limits)?;
+    let (yuv, out_w, out_h) = decode_item_yuv(container, item_id, limits)?;
 
-    // Colour description: the primary (grid) item's colr wins; tiles may
-    // carry their own — used as fallback. Without any nclx box, the coded
+    // Colour description: the item's own colr wins (for a grid, the grid
+    // item's); tiles may carry their own — used as fallback. Without any nclx box, the coded
     // picture's own VUI signalling decides.
-    let color_info = collect_color_info(&container, primary);
+    let color_info = collect_color_info(container, item_id);
     let nclx = color_info
         .nclx
-        .unwrap_or_else(|| bitstream_nclx(&container, primary));
+        .unwrap_or_else(|| bitstream_nclx(container, item_id));
 
     let rgb = color::yuv_to_rgb(&yuv, &nclx);
 
     // Optional alpha auxiliary image, decoded to a single channel matching
     // the pre-transform geometry. `None` on any failure — alpha is a
     // best-effort enhancement, never a reason to fail the whole file.
-    let alpha = decode_alpha_plane(&container, primary, out_w, out_h, limits);
+    let alpha = decode_alpha_plane(container, item_id, out_w, out_h, limits);
 
     // Finish per storage width: crop the grid canvas to its output size,
     // interleave alpha, apply orientation transforms.
@@ -411,6 +454,77 @@ fn declared_image_size(container: &Container<'_>, item_id: u32) -> Result<(u32, 
             _ => None,
         })
         .ok_or_else(|| HeifError::Invalid(format!("image item {item_id} has no ispe property")))
+}
+
+/// Metadata of one image item (the primary item or a thumbnail): display
+/// size after the item's own transforms, coded bit depth, alpha, colour.
+fn item_metadata(container: &Container<'_>, item_id: u32) -> Result<ImageMetadata, HeifError> {
+    check_essential_properties(container, item_id)?;
+
+    let (mut width, mut height) = declared_image_size(container, item_id)?;
+    for (_, property) in container.item_properties(item_id) {
+        match property {
+            Property::Clap {
+                width_n,
+                width_d,
+                height_n,
+                height_d,
+                ..
+            } => {
+                if *width_d == 0 || *height_d == 0 {
+                    return Err(HeifError::Invalid(
+                        "clean aperture has a zero denominator".into(),
+                    ));
+                }
+                let crop_width = (f64::from(*width_n) / f64::from(*width_d)).round() as u32;
+                let crop_height = (f64::from(*height_n) / f64::from(*height_d)).round() as u32;
+                if crop_width == 0 || crop_height == 0 || crop_width > width || crop_height > height
+                {
+                    return Err(HeifError::Invalid(format!(
+                        "clean aperture {crop_width}x{crop_height} outside image {width}x{height}"
+                    )));
+                }
+                width = crop_width;
+                height = crop_height;
+            }
+            Property::Irot { angle } if angle % 2 == 1 => {
+                std::mem::swap(&mut width, &mut height);
+            }
+            _ => {}
+        }
+    }
+
+    let coded_item = match container.items.get(&item_id) {
+        Some(info) if &info.item_type == b"hvc1" => item_id,
+        Some(info) if &info.item_type == b"grid" => container
+            .referenced_items(item_id, b"dimg")
+            .into_iter()
+            .next()
+            .ok_or_else(|| HeifError::Invalid("grid has no tile references".into()))?,
+        Some(info) => {
+            return Err(HeifError::UnsupportedCodec(bytes::fourcc_str(
+                info.item_type,
+            )))
+        }
+        None => return Err(HeifError::Invalid(format!("item {item_id} not in iinf"))),
+    };
+    check_essential_properties(container, coded_item)?;
+    let bit_depth = container
+        .find_property(coded_item, |property| match property {
+            Property::HvcC(record) => Some(hevc::hvcc_bit_depth(record)),
+            _ => None,
+        })
+        .ok_or_else(|| {
+            HeifError::Invalid(format!("coded item {coded_item} has no hvcC property"))
+        })??;
+
+    Ok(ImageMetadata {
+        width,
+        height,
+        bit_depth,
+        has_alpha: find_alpha_item(container, item_id).is_some(),
+        color: collect_color_info(container, item_id),
+    })
 }
 
 fn check_declared_pixels(
@@ -659,12 +773,12 @@ fn decode_grid(
     Ok((canvas, out_w, out_h))
 }
 
-/// Colour description for the decode: the primary item's `colr` if present,
-/// else the first grid tile's.
-fn collect_color_info(container: &Container<'_>, primary: u32) -> ColorInfo {
+/// Colour description for the decode: the item's own `colr` if present,
+/// else (for a grid) the first tile's.
+fn collect_color_info(container: &Container<'_>, item_id: u32) -> ColorInfo {
     let mut info = ColorInfo::default();
-    let visit = |item_id: u32, info: &mut ColorInfo| {
-        for (_, property) in container.item_properties(item_id) {
+    let visit = |id: u32, info: &mut ColorInfo| {
+        for (_, property) in container.item_properties(id) {
             if let Property::Colr(c) = property {
                 match c {
                     ColorProperty::Nclx {
@@ -687,22 +801,22 @@ fn collect_color_info(container: &Container<'_>, primary: u32) -> ColorInfo {
             }
         }
     };
-    visit(primary, &mut info);
+    visit(item_id, &mut info);
     if info.nclx.is_none() {
-        if let Some(first_tile) = container.referenced_items(primary, b"dimg").first() {
+        if let Some(first_tile) = container.referenced_items(item_id, b"dimg").first() {
             visit(*first_tile, &mut info);
         }
     }
     info
 }
 
-fn find_alpha_item(container: &Container<'_>, primary: u32) -> Option<u32> {
+fn find_alpha_item(container: &Container<'_>, item_id: u32) -> Option<u32> {
     container
         .references
         .iter()
         .find(|reference| {
             &reference.ref_type == b"auxl"
-                && reference.to_items.contains(&primary)
+                && reference.to_items.contains(&item_id)
                 && container
                     .find_property(reference.from_item, |property| match property {
                         Property::AuxC(urn) => {
@@ -724,19 +838,19 @@ fn find_alpha_item(container: &Container<'_>, primary: u32) -> Option<u32> {
 /// and clips highlights.
 ///
 /// Best-effort: a missing or unparseable SPS leaves the defaults in place.
-fn bitstream_nclx(container: &Container<'_>, primary: u32) -> Nclx {
+fn bitstream_nclx(container: &Container<'_>, item_id: u32) -> Nclx {
     /// CICP code point meaning "unspecified" — carries no information.
     const UNSPECIFIED: u8 = 2;
 
     let mut nclx = Nclx::default();
-    // The coded picture is the primary item itself, or — for a grid — its
+    // The coded picture is the item itself, or — for a grid — its
     // first tile (tiles of one grid share their coding parameters).
-    let coded_item = match container.items.get(&primary) {
+    let coded_item = match container.items.get(&item_id) {
         Some(info) if &info.item_type == b"grid" => container
-            .referenced_items(primary, b"dimg")
+            .referenced_items(item_id, b"dimg")
             .first()
             .copied(),
-        Some(_) => Some(primary),
+        Some(_) => Some(item_id),
         None => None,
     };
     let vui = coded_item
@@ -775,12 +889,12 @@ fn bitstream_nclx(container: &Container<'_>, primary: u32) -> Nclx {
 /// 0..65535) matching the master's pre-transform output size.
 fn decode_alpha_plane(
     container: &Container<'_>,
-    primary: u32,
+    item_id: u32,
     out_w: usize,
     out_h: usize,
     limits: &Limits,
 ) -> Option<Vec<u16>> {
-    let aux_item = find_alpha_item(container, primary)?;
+    let aux_item = find_alpha_item(container, item_id)?;
     let (yuv, aux_w, aux_h) = decode_item_yuv(container, aux_item, limits).ok()?;
     if aux_w != out_w || aux_h != out_h {
         return None;
