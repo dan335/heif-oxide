@@ -128,7 +128,16 @@ pub fn max_picture_pixels(limits: &crate::Limits) -> u64 {
 
 /// Decode a single still picture from an Annex B stream, returning the first
 /// output frame (a HEIF item is exactly one coded picture).
-pub fn decode_first_frame(annex_b: &[u8], limits: &crate::Limits) -> Result<Frame, HeifError> {
+///
+/// With `threads` above 1 the decoder splits the picture's CTB rows across
+/// threads (wavefront parallel processing, when the stream enables it).
+/// Grid tiles are already decoded in parallel, so they pass 1.
+pub fn decode_first_frame(
+    annex_b: &[u8],
+    limits: &crate::Limits,
+    threads: usize,
+) -> Result<Frame, HeifError> {
+    let codec_error = |e: rust_h265::DecodeError| HeifError::Codec(e.to_string());
     let nals = parse_annex_b(annex_b);
     if nals.is_empty() {
         return Err(HeifError::Codec("no NAL units in item payload".into()));
@@ -136,15 +145,17 @@ pub fn decode_first_frame(annex_b: &[u8], limits: &crate::Limits) -> Result<Fram
     let mut decoder = Decoder::with_limits(DecodeLimits {
         max_picture_pixels: max_picture_pixels(limits),
         max_picture_memory_bytes: limits.max_picture_memory_bytes as u64,
-    });
+    })
+    .with_threads(threads);
     for nal in &nals {
-        match decoder.decode_nal(nal) {
-            Ok(Some(frame)) => return Ok(frame),
-            Ok(None) => {}
-            Err(e) => return Err(HeifError::Codec(e.to_string())),
+        if let Some(frame) = decoder.decode_nal(nal).map_err(codec_error)? {
+            return Ok(frame);
         }
     }
-    decoder
-        .flush()
-        .ok_or_else(|| HeifError::Codec("decoder produced no frame".into()))
+    let frame = decoder.flush();
+    // With threads, slice data errors surface only once decoding finishes.
+    if let Some(e) = decoder.next_error() {
+        return Err(codec_error(e));
+    }
+    frame.ok_or_else(|| HeifError::Codec("decoder produced no frame".into()))
 }

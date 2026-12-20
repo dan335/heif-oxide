@@ -7,7 +7,7 @@ use crate::bytes::fourcc_str;
 use crate::color::{self, RgbBuffer, YuvImage};
 use crate::error::HeifError;
 use crate::item::{check_essential_properties, declared_image_size, transforms};
-use crate::{grid, hevc, transform, DecodedImage, Limits, Pixels};
+use crate::{grid, hevc, parallel, transform, DecodedImage, Limits, Pixels};
 
 /// Decode one image item (the primary item or a thumbnail) to display-ready
 /// sRGB, applying its own transforms, colour description and alpha.
@@ -95,7 +95,8 @@ pub fn decode_item_yuv(
     check_declared_pixels(container, item_id, limits)?;
     match &container.item(item_id)?.item_type {
         b"hvc1" => {
-            let yuv = decode_coded_item(container, item_id, limits)?;
+            let threads = parallel::thread_count();
+            let yuv = decode_coded_item(container, item_id, limits, threads)?;
             let (w, h) = (yuv.width, yuv.height);
             Ok((yuv, w, h))
         }
@@ -131,11 +132,12 @@ fn check_declared_pixels(
     Ok(())
 }
 
-/// Decode one `hvc1` coded item via rust_h265.
+/// Decode one `hvc1` coded item via rust_h265, on up to `threads` threads.
 pub fn decode_coded_item(
     container: &Container<'_>,
     item_id: u32,
     limits: &Limits,
+    threads: usize,
 ) -> Result<YuvImage, HeifError> {
     check_essential_properties(container, item_id)?;
     let record = container
@@ -144,7 +146,7 @@ pub fn decode_coded_item(
     let config = hevc::parse_hvcc(record)?;
     let payload = container.item_payload(item_id)?;
     let annex_b = hevc::build_annex_b(&config, &payload)?;
-    let frame = hevc::decode_first_frame(&annex_b, limits)?;
+    let frame = hevc::decode_first_frame(&annex_b, limits, threads)?;
     // The frame reports only the luma depth; chroma's comes from the SPS
     // (trusted only when it agrees with the frame on luma).
     let chroma_bit_depth = config

@@ -90,7 +90,7 @@ non-exhaustive, so downstream matches need a wildcard arm.
 
 | Feature | Status |
 | --- | --- |
-| Single-picture `hvc1` items | ✅ |
+| Single-picture `hvc1` items | ✅ rows decoded in parallel (wavefront) when the stream allows it |
 | Grid-tiled images (every iPhone photo) | ✅ tiles decoded in parallel |
 | 8-bit and 10-bit HEVC (Main / Main 10) | ✅ 10-bit → 16-bit output |
 | 4:2:0 and 4:4:4 chroma | ✅ 4:4:4 decodes with full-resolution chroma (some edited iPhone photos use it); 4:2:2 is rejected |
