@@ -75,6 +75,11 @@ parallel grid tiles, the assembled canvas, RGB output, and transforms can
 consume additional memory. Alpha is best-effort; an auxiliary image that
 fails decoding or exceeds its limits may be omitted.
 
+`decode_thumbnail_with(data, min_long_edge, &limits)` applies the same limits
+to thumbnail decodes. A thumbnail that exceeds them, or fails to decode for
+any other reason, is passed over for the next larger one, and with none left
+the call returns `Ok(None)` rather than an error.
+
 Declared image sizes above `max_pixels` return
 `HeifError::ImageTooLarge { width, height, max_pixels }`. HEVC decoder limit
 violations may return `HeifError::Codec`; invalid grid aggregates and other
