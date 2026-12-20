@@ -154,8 +154,35 @@ impl<'a> Container<'a> {
     }
 
     /// Find the first property of a kind on an item (association order).
-    pub fn find_property<T, F: Fn(&Property) -> Option<T>>(&self, item_id: u32, f: F) -> Option<T> {
+    pub fn find_property<'s, T>(
+        &'s self,
+        item_id: u32,
+        f: impl Fn(&'s Property) -> Option<T>,
+    ) -> Option<T> {
         self.item_properties(item_id).find_map(|(_, p)| f(p))
+    }
+
+    /// The item's `iinf` entry.
+    pub fn item(&self, item_id: u32) -> Result<&ItemInfo, HeifError> {
+        self.items
+            .get(&item_id)
+            .ok_or_else(|| HeifError::Invalid(format!("item {item_id} not in iinf")))
+    }
+
+    /// The item's `ispe` (declared width and height), if it has one.
+    pub fn ispe(&self, item_id: u32) -> Option<(u32, u32)> {
+        self.find_property(item_id, |property| match property {
+            Property::Ispe { width, height } => Some((*width, *height)),
+            _ => None,
+        })
+    }
+
+    /// The item's raw `hvcC` record, if it has one.
+    pub fn hvcc(&self, item_id: u32) -> Option<&[u8]> {
+        self.find_property(item_id, |property| match property {
+            Property::HvcC(record) => Some(record.as_slice()),
+            _ => None,
+        })
     }
 
     /// The items a source item references with `ref_type` (e.g. the tile
@@ -170,10 +197,7 @@ impl<'a> Container<'a> {
 
     /// Assemble an item's payload bytes by concatenating its `iloc` extents.
     pub fn item_payload(&self, item_id: u32) -> Result<Vec<u8>, HeifError> {
-        let info = self
-            .items
-            .get(&item_id)
-            .ok_or_else(|| HeifError::Invalid(format!("item {item_id} not in iinf")))?;
+        let info = self.item(item_id)?;
         if info.protection_index != 0 {
             return Err(HeifError::Unsupported("protected (encrypted) items".into()));
         }

@@ -20,7 +20,9 @@
 
 use rust_h265::Frame;
 
+use crate::boxes::{ColorProperty, Container, Property};
 use crate::error::HeifError;
+use crate::{hevc, item, parallel, sps};
 
 /// The `colr` nclx colour description (CICP code points, H.273 numbering).
 #[derive(Debug, Clone, Copy)]
@@ -46,6 +48,100 @@ impl Default for Nclx {
             full_range: false,
         }
     }
+}
+
+/// What the container declared about colour, for callers that want to know
+/// what conversions were applied. Pixels are always delivered as sRGB.
+#[derive(Debug, Clone, Default)]
+pub struct ColorInfo {
+    /// The `colr` nclx description, if present. When it is absent the
+    /// decoder falls back to the colour signalling inside the HEVC
+    /// bitstream (the SPS VUI), and only then to its defaults (BT.709
+    /// matrix, limited range, sRGB primaries).
+    pub nclx: Option<Nclx>,
+    /// An ICC profile was present (noted, not applied).
+    pub icc_present: bool,
+}
+
+/// What the container declares about an item's colour: its own `colr`
+/// boxes, and for a grid without an nclx box, its first tile's.
+pub fn container_color_info(container: &Container<'_>, item_id: u32) -> ColorInfo {
+    let mut info = ColorInfo::default();
+    let visit = |id: u32, info: &mut ColorInfo| {
+        for (_, property) in container.item_properties(id) {
+            match property {
+                Property::Colr(ColorProperty::Nclx {
+                    primaries,
+                    transfer,
+                    matrix,
+                    full_range,
+                }) => {
+                    info.nclx.get_or_insert(Nclx {
+                        primaries: *primaries,
+                        transfer: *transfer,
+                        matrix: *matrix,
+                        full_range: *full_range,
+                    });
+                }
+                Property::Colr(ColorProperty::Icc) => info.icc_present = true,
+                _ => {}
+            }
+        }
+    };
+    visit(item_id, &mut info);
+    if info.nclx.is_none() {
+        if let Some(first_tile) = container.referenced_items(item_id, b"dimg").first() {
+            visit(*first_tile, &mut info);
+        }
+    }
+    info
+}
+
+/// The colour description to convert an item with: the container's nclx
+/// if it declares one, else what the coded picture's SPS VUI signals
+/// (H.265 §E.2.1) over the defaults.
+///
+/// iPhone photos are the common VUI case: they carry an ICC profile instead
+/// of nclx, and their bitstream says full range, BT.601 matrix, Display P3
+/// primaries. Treating them as the limited-range default crushes shadows
+/// and clips highlights.
+pub fn effective_nclx(container: &Container<'_>, item_id: u32, declared: &ColorInfo) -> Nclx {
+    declared
+        .nclx
+        .unwrap_or_else(|| bitstream_nclx(container, item_id))
+}
+
+/// Best-effort: a missing or unparseable SPS leaves the defaults in place.
+fn bitstream_nclx(container: &Container<'_>, item_id: u32) -> Nclx {
+    /// CICP code point meaning "unspecified": carries no information.
+    const UNSPECIFIED: u8 = 2;
+
+    let mut nclx = Nclx::default();
+    let vui = item::coded_item(container, item_id)
+        .and_then(|coded| container.hvcc(coded))
+        .and_then(|record| hevc::parse_hvcc(record).ok())
+        .and_then(|config| {
+            config
+                .parameter_sets
+                .iter()
+                .find(|nal| sps::is_sps(nal))
+                .and_then(|nal| sps::vui_colour(nal))
+        });
+    if let Some(vui) = vui {
+        nclx.full_range = vui.full_range;
+        if let Some((primaries, transfer, matrix)) = vui.description {
+            if primaries != UNSPECIFIED {
+                nclx.primaries = u16::from(primaries);
+            }
+            if transfer != UNSPECIFIED {
+                nclx.transfer = u16::from(transfer);
+            }
+            if matrix != UNSPECIFIED {
+                nclx.matrix = u16::from(matrix);
+            }
+        }
+    }
+    nclx
 }
 
 /// Planar YCbCr image, 4:2:0 or 4:4:4, with u16 sample storage (holds 8-bit
@@ -420,51 +516,17 @@ pub fn yuv_to_rgb(img: &YuvImage, nclx: &Nclx) -> RgbBuffer {
         }
     };
 
+    let rows_per_strip = img.height.div_ceil(parallel::thread_count()).max(1);
+    let strip_len = rows_per_strip * w * 3;
     if is_8bit {
-        #[cfg(target_family = "wasm")]
-        convert_rows(0, &mut out8, &mut []);
-
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let convert_rows = &convert_rows;
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-            let rows_per_strip = ((img.height + threads - 1) / threads.max(1)).max(1);
-            let strips: Vec<(usize, &mut [u8])> = out8
-                .chunks_mut(rows_per_strip * w * 3)
-                .enumerate()
-                .map(|(i, c)| (i * rows_per_strip, c))
-                .collect();
-            std::thread::scope(|s| {
-                for (row_start, strip) in strips {
-                    s.spawn(move || convert_rows(row_start, strip, &mut []));
-                }
-            });
-        }
+        parallel::for_each_chunk(&mut out8, strip_len, |index, strip| {
+            convert_rows(index * rows_per_strip, strip, &mut []);
+        });
         RgbBuffer::Rgb8(out8)
     } else {
-        #[cfg(target_family = "wasm")]
-        convert_rows(0, &mut [], &mut out16);
-
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let convert_rows = &convert_rows;
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-            let rows_per_strip = ((img.height + threads - 1) / threads.max(1)).max(1);
-            let strips: Vec<(usize, &mut [u16])> = out16
-                .chunks_mut(rows_per_strip * w * 3)
-                .enumerate()
-                .map(|(i, c)| (i * rows_per_strip, c))
-                .collect();
-            std::thread::scope(|s| {
-                for (row_start, strip) in strips {
-                    s.spawn(move || convert_rows(row_start, &mut [], strip));
-                }
-            });
-        }
+        parallel::for_each_chunk(&mut out16, strip_len, |index, strip| {
+            convert_rows(index * rows_per_strip, &mut [], strip);
+        });
         RgbBuffer::Rgb16(out16)
     }
 }

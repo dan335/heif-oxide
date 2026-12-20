@@ -15,6 +15,9 @@ use crate::error::HeifError;
 
 /// The parts of an `hvcC` record the decoder needs.
 pub struct HvcConfig {
+    /// Luma bit depth the record declares (`bitDepthLumaMinus8 + 8`). The
+    /// SPS is authoritative; this is the fallback when it cannot be read.
+    pub bit_depth: u8,
     /// Byte width of each NAL length prefix in the item payload
     /// (`lengthSizeMinusOne + 1`; 1, 2 or 4).
     pub nal_length_size: u8,
@@ -23,9 +26,16 @@ pub struct HvcConfig {
     pub parameter_sets: Vec<Vec<u8>>,
 }
 
-/// Read the luma bit depth from an HEVCDecoderConfigurationRecord.
-pub fn hvcc_bit_depth(record: &[u8]) -> Result<u8, HeifError> {
+/// Parse an HEVCDecoderConfigurationRecord.
+pub fn parse_hvcc(record: &[u8]) -> Result<HvcConfig, HeifError> {
     let mut r = Reader::new(record, "hvcC");
+    // Fixed-layout preamble (ISO 14496-15 §8.3.3.1):
+    //   [0]      configurationVersion (= 1)
+    //   [1..17]  profile/tier/level, constraint flags, chroma format
+    //   [17]     …(5 bits)… | bitDepthLumaMinus8 (3 bits)
+    //   [18..21] chroma bit depth, frame rate
+    //   [21]     …(6 bits)… | lengthSizeMinusOne (2 bits)
+    //   [22]     numOfArrays
     let version = r.u8()?;
     if version != 1 {
         return Err(HeifError::Invalid(format!(
@@ -33,26 +43,8 @@ pub fn hvcc_bit_depth(record: &[u8]) -> Result<u8, HeifError> {
         )));
     }
     r.skip(16)?;
-    Ok((r.u8()? & 0x7) + 8)
-}
-
-/// Parse an HEVCDecoderConfigurationRecord.
-pub fn parse_hvcc(record: &[u8]) -> Result<HvcConfig, HeifError> {
-    let mut r = Reader::new(record, "hvcC");
-    // Fixed-layout preamble (ISO 14496-15 §8.3.3.1):
-    //   [0]     configurationVersion (= 1)
-    //   [1..21] profile/tier/level, constraint flags, chroma format,
-    //           bit depths, frame rate — all irrelevant here, the SPS
-    //           carries the authoritative values.
-    //   [21]    …(2 bits)… | lengthSizeMinusOne (2 bits)
-    //   [22]    numOfArrays
-    let version = r.u8()?;
-    if version != 1 {
-        return Err(HeifError::Invalid(format!(
-            "hvcC configurationVersion {version} (expected 1)"
-        )));
-    }
-    r.skip(20)?;
+    let bit_depth = (r.u8()? & 0x7) + 8;
+    r.skip(3)?;
     let nal_length_size = (r.u8()? & 0x3) + 1;
     let num_arrays = r.u8()?;
     let mut parameter_sets = Vec::new();
@@ -66,6 +58,7 @@ pub fn parse_hvcc(record: &[u8]) -> Result<HvcConfig, HeifError> {
         }
     }
     Ok(HvcConfig {
+        bit_depth,
         nal_length_size,
         parameter_sets,
     })
@@ -132,7 +125,7 @@ pub fn decode_first_frame(annex_b: &[u8], limits: &crate::Limits) -> Result<Fram
         match decoder.decode_nal(nal) {
             Ok(Some(frame)) => return Ok(frame),
             Ok(None) => {}
-            Err(e) => return Err(HeifError::Codec(format!("{e:?}"))),
+            Err(e) => return Err(HeifError::Codec(e.to_string())),
         }
     }
     decoder

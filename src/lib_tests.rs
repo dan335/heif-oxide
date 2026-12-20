@@ -3,7 +3,9 @@
 //! plane values) wrapped into HEIC containers by `test_builder`.
 
 use super::*;
+use crate::alpha::decode_alpha_plane;
 use crate::test_builder as tb;
+use crate::{boxes, hevc};
 
 /// Load a committed Annex B fixture and split it into (hvcC box, payload).
 fn fixture_item(name: &str) -> (Vec<u8>, Vec<u8>) {
