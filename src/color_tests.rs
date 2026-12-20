@@ -11,6 +11,7 @@ fn flat(width: usize, height: usize, bit_depth: u8, y: u16, u: u16, v: u16) -> Y
         width,
         height,
         bit_depth,
+        chroma_bit_depth: bit_depth,
         chroma_shift_w: 1,
         chroma_shift_h: 1,
         y: vec![y; width * height],
@@ -25,6 +26,7 @@ fn flat_444(width: usize, height: usize, bit_depth: u8, y: u16, u: u16, v: u16) 
         width,
         height,
         bit_depth,
+        chroma_bit_depth: bit_depth,
         chroma_shift_w: 0,
         chroma_shift_h: 0,
         y: vec![y; width * height],
@@ -156,7 +158,7 @@ fn p3_primaries_shift_colors() {
 /// Grid blitting places tiles at the right plane offsets, chroma included.
 #[test]
 fn blit_places_tiles() {
-    let mut canvas = YuvImage::black(4, 2, 8, 1, 1);
+    let mut canvas = YuvImage::black(4, 2, 8, 8, 1, 1);
     let left = flat(2, 2, 8, 10, 20, 30);
     let right = flat(2, 2, 8, 40, 50, 60);
     canvas.blit(&left, 0, 0).unwrap();
@@ -169,7 +171,7 @@ fn blit_places_tiles() {
 /// Odd blit offsets (which would shear the chroma grid) are rejected.
 #[test]
 fn blit_rejects_odd_offsets() {
-    let mut canvas = YuvImage::black(4, 4, 8, 1, 1);
+    let mut canvas = YuvImage::black(4, 4, 8, 8, 1, 1);
     let tile = flat(2, 2, 8, 0, 0, 0);
     assert!(canvas.blit(&tile, 1, 0).is_err());
     assert!(canvas.blit(&tile, 0, 1).is_err());
@@ -178,7 +180,7 @@ fn blit_rejects_odd_offsets() {
 /// 4:4:4 tiles carry one chroma sample per pixel, so any offset aligns.
 #[test]
 fn blit_places_444_tiles_at_odd_offsets() {
-    let mut canvas = YuvImage::black(2, 1, 8, 0, 0);
+    let mut canvas = YuvImage::black(2, 1, 8, 8, 0, 0);
     canvas.blit(&flat_444(1, 1, 8, 10, 20, 30), 0, 0).unwrap();
     canvas.blit(&flat_444(1, 1, 8, 40, 50, 60), 1, 0).unwrap();
     assert_eq!(canvas.y, vec![10, 40]);
@@ -189,9 +191,9 @@ fn blit_places_444_tiles_at_odd_offsets() {
 /// A 4:4:4 tile in a 4:2:0 canvas (or the other way round) is rejected.
 #[test]
 fn blit_rejects_mixed_chroma_formats() {
-    let mut canvas = YuvImage::black(4, 4, 8, 1, 1);
+    let mut canvas = YuvImage::black(4, 4, 8, 8, 1, 1);
     assert!(canvas.blit(&flat_444(2, 2, 8, 0, 0, 0), 0, 0).is_err());
-    let mut canvas = YuvImage::black(4, 4, 8, 0, 0);
+    let mut canvas = YuvImage::black(4, 4, 8, 8, 0, 0);
     assert!(canvas.blit(&flat(2, 2, 8, 0, 0, 0), 0, 0).is_err());
 }
 
@@ -239,4 +241,77 @@ fn srgb_tables_match_exact_curves() {
     assert_eq!(tables.encode(0.0), 0.0);
     assert!((tables.decode(1.0) - 1.0).abs() < 1e-6);
     assert!((tables.encode(1.0) - 1.0).abs() < 1e-6);
+}
+
+/// Matrix coefficients 0 stores G, B and R in the Y, Cb and Cr planes.
+#[test]
+fn identity_matrix_reads_planes_as_gbr() {
+    let full = Nclx {
+        matrix: 0,
+        full_range: true,
+        ..Nclx::default()
+    };
+    let img = flat_444(2, 2, 8, 200, 50, 100);
+    assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &full)), [100, 200, 50], 0);
+
+    // Limited range expands each plane from 16..: G over 219 codes, R and B
+    // over 224, as libheif does.
+    let limited = Nclx {
+        matrix: 0,
+        full_range: false,
+        ..Nclx::default()
+    };
+    let img = flat_444(2, 2, 8, 235, 16, 240);
+    assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &limited)), [255, 255, 0], 0);
+}
+
+/// Unspecified and unsupported matrix codes, and the default description,
+/// use BT.601 like libheif.
+#[test]
+fn unspecified_matrix_is_bt601() {
+    let img = flat(4, 4, 8, 81, 90, 240);
+    for matrix in [2, 3, 8, 99] {
+        let nclx = Nclx {
+            matrix,
+            ..Nclx::default()
+        };
+        assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &nclx)), [254, 0, 0], 1);
+    }
+    assert_eq!(Nclx::default().matrix, 6);
+    assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &Nclx::default())), [254, 0, 0], 1);
+}
+
+/// BT.709 and BT.2020 weights decode their own encodings of pure red.
+#[test]
+fn bt709_and_bt2020_red() {
+    // Limited-range 8-bit Y'CbCr of R'G'B' = (1, 0, 0) per matrix.
+    for (matrix, (y, cb, cr)) in [(1, (63, 102, 240)), (9, (74, 97, 240))] {
+        let nclx = Nclx {
+            matrix,
+            ..Nclx::default()
+        };
+        let img = flat(4, 4, 8, y, cb, cr);
+        assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &nclx)), [255, 0, 0], 2);
+    }
+}
+
+/// Chroma coded at a different bit depth from luma is scaled by its own
+/// depth: 8-bit luma with 10-bit chroma decodes like all-8-bit.
+#[test]
+fn chroma_bit_depth_differs_from_luma() {
+    let mut img = flat(4, 4, 8, 81, 360, 960);
+    img.chroma_bit_depth = 10;
+    let nclx = Nclx {
+        matrix: 6,
+        ..Nclx::default()
+    };
+    assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &nclx)), [254, 0, 0], 1);
+}
+
+/// A grid canvas starts with neutral chroma at the chroma bit depth.
+#[test]
+fn black_canvas_uses_chroma_bit_depth() {
+    let canvas = YuvImage::black(2, 2, 8, 10, 1, 1);
+    assert_eq!(canvas.u, vec![512]);
+    assert_eq!(canvas.v, vec![512]);
 }

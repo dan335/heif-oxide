@@ -147,6 +147,7 @@ pub fn decode_grid(
         canvas_w,
         canvas_h,
         decoded[0].bit_depth,
+        decoded[0].chroma_bit_depth,
         decoded[0].chroma_shift_w,
         decoded[0].chroma_shift_h,
     );

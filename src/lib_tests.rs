@@ -298,14 +298,23 @@ fn rejects_amplifying_grids_before_decoding() {
 
 #[test]
 fn rejects_excessive_transforms_before_decoding() {
+    let (hvcc, _) = fixture_item("flat_red_64");
+    let mut props = vec![(true, hvcc), (false, tb::ispe(64, 64))];
+    props.extend((0..5).map(|_| (false, tb::irot(1))));
     let items = [tb::TestItem {
         id: 1,
         item_type: *b"hvc1",
         payload: vec![0; 16],
-        props: (0..5).map(|_| (false, tb::irot(1))).collect(),
+        props,
     }];
+    let file = tb::make_heic(&items, 1, &[]);
     assert!(matches!(
-        decode_bytes(&tb::make_heic(&items, 1, &[])),
+        decode_bytes(&file),
+        Err(HeifError::Invalid(message)) if message.contains("5 transforms")
+    ));
+    // read_metadata applies the same check.
+    assert!(matches!(
+        read_metadata(&file),
         Err(HeifError::Invalid(message)) if message.contains("5 transforms")
     ));
 }
@@ -400,8 +409,10 @@ fn rejects_spoofed_dimensions_using_bitstream_pixel_limit() {
     ));
 }
 
+/// Without `ispe`, the SPS's picture size stands in for the declared size,
+/// so the limit still applies before decoding.
 #[test]
-fn enforces_bitstream_pixel_limit_without_ispe() {
+fn enforces_pixel_limit_without_ispe() {
     let (hvcc, payload) = fixture_item("flat_red_64");
     let items = [tb::TestItem {
         id: 1,
@@ -416,8 +427,14 @@ fn enforces_bitstream_pixel_limit_without_ispe() {
     };
     assert!(matches!(
         decode_bytes_with(&file, &limits),
-        Err(HeifError::Codec(_))
+        Err(HeifError::ImageTooLarge {
+            width: 64,
+            height: 64,
+            max_pixels: 256,
+        })
     ));
+    let metadata = read_metadata(&file).expect("metadata without ispe");
+    assert_eq!((metadata.width, metadata.height), (64, 64));
     let image = decode_bytes(&file).expect("decode without ispe");
     assert_eq!((image.width, image.height), (64, 64));
     assert_flat_rgb8(&image, [254, 0, 0], 1);
@@ -644,8 +661,8 @@ fn reads_grid_metadata_with_orientation() {
 
 #[test]
 fn reads_ten_bit_and_alpha_metadata() {
-    let (mut hvcc_main, payload_main) = fixture_item("flat_mid_64_10bit");
-    hvcc_main[25] = 0xFA;
+    // The builder's hvcC declares 8 bits; the SPS inside it says 10.
+    let (hvcc_main, payload_main) = fixture_item("flat_mid_64_10bit");
     let (hvcc_alpha, payload_alpha) = fixture_item("flat_gray_64");
     let items = [
         tb::TestItem {

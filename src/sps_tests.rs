@@ -6,6 +6,11 @@
 use super::*;
 use crate::test_builder as tb;
 
+/// The VUI colour signalling of an SPS NAL unit, if it parses that far.
+fn vui_colour(sps_nal: &[u8]) -> Option<VuiColour> {
+    parse(sps_nal)?.colour
+}
+
 /// MSB-first bit writer producing an SPS NAL unit (header + RBSP with
 /// emulation prevention), independent of the reader under test.
 struct SpsWriter {
@@ -428,4 +433,62 @@ fn parses_real_x265_parameter_sets() {
     }
     // Authored the way an iPhone signals its pictures.
     assert_eq!(sps_colour("flat_full_range_64"), Some(iphone_colour()));
+}
+
+/// Geometry and bit depths: the conformance window crops in chroma units
+/// (two luma samples per unit in 4:2:0, one in 4:4:4).
+#[test]
+fn reads_picture_size_and_bit_depths() {
+    let sps = parse(&build_sps(&SpsOptions::default())).expect("parse");
+    assert_eq!(
+        (sps.chroma_format_idc, sps.width, sps.height),
+        (1, 4032, 3024)
+    );
+    assert_eq!((sps.bit_depth_luma, sps.bit_depth_chroma), (8, 8));
+    assert_eq!(sps.colour, None);
+
+    let sps = parse(&build_sps(&SpsOptions {
+        conformance_window: true,
+        ..SpsOptions::default()
+    }))
+    .expect("parse");
+    assert_eq!((sps.width, sps.height), (4032 - 8, 3024 - 16));
+
+    let sps = parse(&build_sps(&SpsOptions {
+        chroma_444: true,
+        conformance_window: true,
+        vui: Some(iphone_vui()),
+        ..SpsOptions::default()
+    }))
+    .expect("parse");
+    assert_eq!(
+        (sps.chroma_format_idc, sps.width, sps.height),
+        (3, 4032 - 4, 3024 - 8)
+    );
+    assert_eq!(sps.colour, Some(iphone_colour()));
+}
+
+/// The committed fixtures' SPSs report their real size and depth.
+#[test]
+fn reads_geometry_of_real_x265_parameter_sets() {
+    for (name, chroma_format_idc, bit_depth) in [
+        ("flat_red_64", 1, 8),
+        ("flat_red_64_444", 3, 8),
+        ("flat_mid_64_10bit", 1, 10),
+    ] {
+        let path = format!("{}/testdata/{name}.h265", env!("CARGO_MANIFEST_DIR"));
+        let annex_b = std::fs::read(path).expect("read fixture");
+        let nal = tb::split_annex_b(&annex_b)
+            .into_iter()
+            .find(|nal| is_sps(nal))
+            .expect("SPS");
+        let sps = parse(nal).expect("parse");
+        assert_eq!(
+            (sps.chroma_format_idc, sps.width, sps.height),
+            (chroma_format_idc, 64, 64),
+            "{name}"
+        );
+        assert_eq!(sps.bit_depth_luma, bit_depth, "{name}");
+        assert_eq!(sps.bit_depth_chroma, bit_depth, "{name}");
+    }
 }

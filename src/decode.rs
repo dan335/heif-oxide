@@ -105,17 +105,18 @@ pub fn decode_item_yuv(
 }
 
 /// Reject an item whose declared size exceeds the pixel limit before any
-/// payload is decoded. A coded item without `ispe` is bounded later, by the
-/// HEVC decoder's limits on the actual bitstream size.
+/// payload is decoded. A coded item whose size cannot be read from the
+/// container is bounded later, by the HEVC decoder's limits on the actual
+/// bitstream size.
 fn check_declared_pixels(
     container: &Container<'_>,
     item_id: u32,
     limits: &Limits,
 ) -> Result<(), HeifError> {
     let (width, height) = match &container.item(item_id)?.item_type {
-        b"hvc1" => match container.ispe(item_id) {
-            Some(size) => size,
-            None => return Ok(()),
+        b"hvc1" => match declared_image_size(container, item_id) {
+            Ok(size) => size,
+            Err(_) => return Ok(()),
         },
         b"grid" => declared_image_size(container, item_id)?,
         other => return Err(HeifError::UnsupportedCodec(fourcc_str(*other))),
@@ -144,5 +145,11 @@ pub fn decode_coded_item(
     let payload = container.item_payload(item_id)?;
     let annex_b = hevc::build_annex_b(&config, &payload)?;
     let frame = hevc::decode_first_frame(&annex_b, limits)?;
-    YuvImage::from_frame(&frame)
+    // The frame reports only the luma depth; chroma's comes from the SPS
+    // (trusted only when it agrees with the frame on luma).
+    let chroma_bit_depth = config
+        .sps()
+        .filter(|sps| sps.bit_depth_luma == frame.bit_depth)
+        .map_or(frame.bit_depth, |sps| sps.bit_depth_chroma);
+    YuvImage::from_frame(&frame, chroma_bit_depth)
 }

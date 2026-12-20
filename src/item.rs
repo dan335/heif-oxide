@@ -5,6 +5,7 @@ use crate::boxes::{Container, Property};
 use crate::bytes::fourcc_str;
 use crate::error::HeifError;
 use crate::grid::GridLayout;
+use crate::hevc;
 
 /// Most transformative properties (`clap`/`irot`/`imir`) one item may carry.
 const MAX_TRANSFORMS: usize = 4;
@@ -62,7 +63,9 @@ pub fn coded_item(container: &Container<'_>, item_id: u32) -> Option<u32> {
 }
 
 /// The image size the container declares, before any transform: the grid
-/// payload's output size, or a coded item's `ispe`.
+/// payload's output size, or a coded item's `ispe`. A coded item without
+/// `ispe` (which the spec requires, but some writers omit) gets its SPS's
+/// picture size instead.
 pub fn declared_image_size(
     container: &Container<'_>,
     item_id: u32,
@@ -71,7 +74,34 @@ pub fn declared_image_size(
         let layout = GridLayout::parse(&container.item_payload(item_id)?)?;
         return Ok((layout.output_width, layout.output_height));
     }
+    if let Some(size) = container.ispe(item_id) {
+        return Ok(size);
+    }
     container
-        .ispe(item_id)
+        .hvcc(item_id)
+        .and_then(|record| hevc::parse_hvcc(record).ok())
+        .and_then(|config| config.sps())
+        .map(|sps| (sps.width, sps.height))
         .ok_or_else(|| HeifError::Invalid(format!("image item {item_id} has no ispe property")))
+}
+
+/// The coded item behind `item_id` (see [`coded_item`]) and its luma bit
+/// depth.
+pub fn coded_bit_depth(container: &Container<'_>, item_id: u32) -> Result<u8, HeifError> {
+    let coded = coded_item(container, item_id)
+        .ok_or_else(|| HeifError::Invalid("grid has no tile references".into()))?;
+    check_essential_properties(container, coded)?;
+    let record = container
+        .hvcc(coded)
+        .ok_or_else(|| HeifError::Invalid(format!("coded item {coded} has no hvcC property")))?;
+    Ok(hevc::parse_hvcc(record)?.luma_bit_depth())
+}
+
+/// Check that `item_id` is an image item this crate can decode (`hvc1` or
+/// `grid`) with no unknown essential property.
+pub fn check_image_item(container: &Container<'_>, item_id: u32) -> Result<(), HeifError> {
+    match &container.item(item_id)?.item_type {
+        b"hvc1" | b"grid" => check_essential_properties(container, item_id),
+        other => Err(HeifError::UnsupportedCodec(fourcc_str(*other))),
+    }
 }

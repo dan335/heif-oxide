@@ -12,6 +12,7 @@ use rust_h265::{parse_annex_b, DecodeLimits, Decoder, Frame};
 
 use crate::bytes::Reader;
 use crate::error::HeifError;
+use crate::sps::{self, Sps};
 
 /// The parts of an `hvcC` record the decoder needs.
 pub struct HvcConfig {
@@ -24,6 +25,21 @@ pub struct HvcConfig {
     /// Parameter-set NAL units (VPS, SPS, PPS, and any prefix SEI), in
     /// record order, without start codes or length prefixes.
     pub parameter_sets: Vec<Vec<u8>>,
+}
+
+impl HvcConfig {
+    /// The record's first base-layer SPS, if it carries one that parses.
+    pub fn sps(&self) -> Option<Sps> {
+        self.parameter_sets
+            .iter()
+            .find(|nal| sps::is_sps(nal))
+            .and_then(|nal| sps::parse(nal))
+    }
+
+    /// Luma bit depth: the SPS's, else what the record itself declares.
+    pub fn luma_bit_depth(&self) -> u8 {
+        self.sps().map_or(self.bit_depth, |sps| sps.bit_depth_luma)
+    }
 }
 
 /// Parse an HEVCDecoderConfigurationRecord.

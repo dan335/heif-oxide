@@ -22,7 +22,7 @@ use rust_h265::Frame;
 
 use crate::boxes::{ColorProperty, Container, Property};
 use crate::error::HeifError;
-use crate::{hevc, item, parallel, sps};
+use crate::{hevc, item, parallel};
 
 /// The `colr` nclx colour description (CICP code points, H.273 numbering).
 #[derive(Debug, Clone, Copy)]
@@ -31,20 +31,23 @@ pub struct Nclx {
     pub primaries: u16,
     /// Transfer characteristics (1 = BT.709, 13 = sRGB, 16 = PQ, 18 = HLG).
     pub transfer: u16,
-    /// Matrix coefficients (1 = BT.709, 6 = BT.601, 9 = BT.2020).
+    /// Matrix coefficients (0 = identity/GBR, 1 = BT.709, 6 = BT.601,
+    /// 9 = BT.2020).
     pub matrix: u16,
     /// Full-range samples rather than limited ("video") range.
     pub full_range: bool,
 }
 
-/// Defaults when a file carries no colour information: BT.709 matrix,
-/// limited range, sRGB primaries — the safest guess for HEVC content.
+/// Defaults when a file carries no colour information: sRGB primaries and
+/// transfer, BT.601 matrix, limited range. This is what libheif assumes
+/// (with libde265, whose SPS defaults to limited range), and limited range
+/// is H.265's inferred `video_full_range_flag`.
 impl Default for Nclx {
     fn default() -> Self {
         Nclx {
             primaries: 1,
             transfer: 13,
-            matrix: 1,
+            matrix: 6,
             full_range: false,
         }
     }
@@ -56,7 +59,7 @@ impl Default for Nclx {
 pub struct ColorInfo {
     /// The `colr` nclx description, if present. When it is absent the
     /// decoder falls back to the colour signalling inside the HEVC
-    /// bitstream (the SPS VUI), and only then to its defaults (BT.709
+    /// bitstream (the SPS VUI), and only then to its defaults (BT.601
     /// matrix, limited range, sRGB primaries).
     pub nclx: Option<Nclx>,
     /// An ICC profile was present (noted, not applied).
@@ -120,13 +123,8 @@ fn bitstream_nclx(container: &Container<'_>, item_id: u32) -> Nclx {
     let vui = item::coded_item(container, item_id)
         .and_then(|coded| container.hvcc(coded))
         .and_then(|record| hevc::parse_hvcc(record).ok())
-        .and_then(|config| {
-            config
-                .parameter_sets
-                .iter()
-                .find(|nal| sps::is_sps(nal))
-                .and_then(|nal| sps::vui_colour(nal))
-        });
+        .and_then(|config| config.sps())
+        .and_then(|sps| sps.colour);
     if let Some(vui) = vui {
         nclx.full_range = vui.full_range;
         if let Some((primaries, transfer, matrix)) = vui.description {
@@ -145,11 +143,15 @@ fn bitstream_nclx(container: &Container<'_>, item_id: u32) -> Nclx {
 }
 
 /// Planar YCbCr image, 4:2:0 or 4:4:4, with u16 sample storage (holds 8-bit
-/// values unscaled; `bit_depth` says how many bits are meaningful).
+/// values unscaled; the bit depths say how many bits are meaningful).
 pub struct YuvImage {
     pub width: usize,
     pub height: usize,
+    /// Luma bit depth.
     pub bit_depth: u8,
+    /// Chroma bit depth (`BitDepthC`). Normally the luma depth, but HEVC
+    /// may code chroma at a different one.
+    pub chroma_bit_depth: u8,
     /// `log2(SubWidthC)` / `log2(SubHeightC)`: 1 for a subsampled chroma
     /// dimension (both in 4:2:0), 0 for full resolution (both in 4:4:4).
     pub chroma_shift_w: u32,
@@ -188,6 +190,7 @@ impl YuvImage {
         width: usize,
         height: usize,
         bit_depth: u8,
+        chroma_bit_depth: u8,
         chroma_shift_w: u32,
         chroma_shift_h: u32,
     ) -> Self {
@@ -195,11 +198,12 @@ impl YuvImage {
         let ch = height.div_ceil(1 << chroma_shift_h);
         // Black in YCbCr is Y=0 (or 16 in limited range — irrelevant, every
         // canvas pixel gets overwritten by a tile), Cb=Cr=half scale.
-        let half = 1u16 << (bit_depth - 1);
+        let half = 1u16 << (chroma_bit_depth - 1);
         YuvImage {
             width,
             height,
             bit_depth,
+            chroma_bit_depth,
             chroma_shift_w,
             chroma_shift_h,
             y: vec![0; width * height],
@@ -209,8 +213,14 @@ impl YuvImage {
     }
 
     /// Wrap a decoded `rust_h265::Frame`, normalizing both storage widths to
-    /// u16 and validating the plane sizes the container promised.
-    pub fn from_frame(frame: &Frame) -> Result<Self, HeifError> {
+    /// u16 and validating the plane sizes. The frame reports only the luma
+    /// bit depth, so the chroma depth comes from the SPS.
+    pub fn from_frame(frame: &Frame, chroma_bit_depth: u8) -> Result<Self, HeifError> {
+        if !(8..=16).contains(&chroma_bit_depth) {
+            return Err(HeifError::Codec(format!(
+                "chroma bit depth {chroma_bit_depth}"
+            )));
+        }
         let (chroma_shift_w, chroma_shift_h) = chroma_shifts(frame.chroma_format_idc)?;
         let width = frame.width as usize;
         let height = frame.height as usize;
@@ -236,6 +246,7 @@ impl YuvImage {
             width,
             height,
             bit_depth: frame.bit_depth,
+            chroma_bit_depth,
             chroma_shift_w,
             chroma_shift_h,
             y: widen(&frame.y, width * height, "luma")?,
@@ -263,7 +274,7 @@ impl YuvImage {
                 "grid tiles at offsets that misalign the chroma grid".into(),
             ));
         }
-        if tile.bit_depth != self.bit_depth {
+        if tile.bit_depth != self.bit_depth || tile.chroma_bit_depth != self.chroma_bit_depth {
             return Err(HeifError::Invalid(
                 "grid tiles with mixed bit depths".into(),
             ));
@@ -300,12 +311,53 @@ pub enum RgbBuffer {
     Rgb16(Vec<u16>),
 }
 
-/// Kr/Kb luma weights for the supported matrix coefficients.
-fn luma_weights(matrix: u16) -> (f32, f32) {
-    match matrix {
-        5 | 6 => (0.299, 0.114),    // BT.601 (Apple HEIC tags matrix 6)
-        9 | 10 => (0.2627, 0.0593), // BT.2020
-        _ => (0.2126, 0.0722),      // BT.709 and everything unrecognized
+/// How a picture's Y'CbCr samples map back to R'G'B'.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Matrix {
+    /// A luma/colour-difference matrix with these Kr/Kb weights.
+    Weights { kr: f32, kb: f32 },
+    /// Matrix coefficients 0 (identity): the planes hold G, B and R.
+    Identity,
+}
+
+/// The matrix for a CICP `matrix_coefficients` code (H.273 Table 4).
+///
+/// Unspecified, reserved and unsupported codes use BT.601, as libheif does:
+/// it is what HEIF writers mean when they leave the matrix out.
+fn matrix(matrix_coefficients: u16, primaries: u16) -> Matrix {
+    const BT601: Matrix = Matrix::Weights {
+        kr: 0.299,
+        kb: 0.114,
+    };
+    const BT709: Matrix = Matrix::Weights {
+        kr: 0.2126,
+        kb: 0.0722,
+    };
+    const BT2020: Matrix = Matrix::Weights {
+        kr: 0.2627,
+        kb: 0.0593,
+    };
+    match matrix_coefficients {
+        0 => Matrix::Identity,
+        1 => BT709,
+        4 => Matrix::Weights { kr: 0.30, kb: 0.11 }, // FCC
+        5 | 6 => BT601,                              // Apple HEIC tags 6
+        7 => Matrix::Weights {
+            kr: 0.212,
+            kb: 0.087,
+        }, // SMPTE 240M
+        9 | 10 => BT2020,
+        // Chromaticity-derived: the weights follow from the primaries.
+        12 | 13 => match primaries {
+            1 => BT709,
+            9 => BT2020,
+            12 => Matrix::Weights {
+                kr: 0.228_975,
+                kb: 0.079_287,
+            }, // Display P3
+            _ => BT601,
+        },
+        _ => BT601,
     }
 }
 
@@ -404,25 +456,29 @@ fn primaries_to_srgb_matrix(primaries: u16) -> Option<[[f32; 3]; 3]> {
 /// Row-parallel across available cores — a 12-megapixel conversion is a
 /// few hundred milliseconds single-threaded, which is worth splitting.
 pub fn yuv_to_rgb(img: &YuvImage, nclx: &Nclx) -> RgbBuffer {
-    let (kr, kb) = luma_weights(nclx.matrix);
-    let kg = 1.0 - kr - kb;
-    let scale = (1u32 << (img.bit_depth - 8)) as f32;
-    let max = ((1u32 << img.bit_depth) - 1) as f32;
+    let matrix = matrix(nclx.matrix, nclx.primaries);
     let primaries_matrix = primaries_to_srgb_matrix(nclx.primaries);
     let srgb = SrgbTables::get();
 
     // Range expansion: limited range puts Y in [16..235]*2^(d-8) and chroma
-    // in [16..240]*2^(d-8); full range uses the whole code range.
+    // in [16..240]*2^(d-8); full range uses the whole code range. Luma and
+    // chroma each follow their own bit depth.
+    let y_scale = (1u32 << (img.bit_depth - 8)) as f32;
+    let y_max = ((1u32 << img.bit_depth) - 1) as f32;
+    let c_scale = (1u32 << (img.chroma_bit_depth - 8)) as f32;
+    let c_max = ((1u32 << img.chroma_bit_depth) - 1) as f32;
     let (y_off, y_span, c_span) = if nclx.full_range {
-        (0.0, max, max)
+        (0.0, y_max, c_max)
     } else {
-        (16.0 * scale, 219.0 * scale, 224.0 * scale)
+        (16.0 * y_scale, 219.0 * y_scale, 224.0 * c_scale)
     };
-    let c_off = if nclx.full_range {
-        // Full range centres chroma at 2^(d-1) exactly.
-        (1u32 << (img.bit_depth - 1)) as f32
-    } else {
-        128.0 * scale
+    // Colour differences are centred: at 2^(d-1) exactly in full range,
+    // 128*2^(d-8) (the same value) in limited range. Identity-coded planes
+    // hold plain B and R, offset like luma.
+    let c_off = match (matrix, nclx.full_range) {
+        (Matrix::Identity, true) => 0.0,
+        (Matrix::Identity, false) => 16.0 * c_scale,
+        (Matrix::Weights { .. }, _) => 128.0 * c_scale,
     };
 
     let cw = img.chroma_width();
@@ -486,10 +542,15 @@ pub fn yuv_to_rgb(img: &YuvImage, nclx: &Nclx) -> RgbBuffer {
                 let cb = (sample(&img.u) - c_off) / c_span;
                 let cr = (sample(&img.v) - c_off) / c_span;
 
-                // Standard YCbCr → R'G'B' from the Kr/Kb weights.
-                let mut r = yv + 2.0 * (1.0 - kr) * cr;
-                let mut b = yv + 2.0 * (1.0 - kb) * cb;
-                let mut g = (yv - kr * r - kb * b) / kg;
+                let (mut r, mut g, mut b) = match matrix {
+                    // Standard YCbCr → R'G'B' from the Kr/Kb weights.
+                    Matrix::Weights { kr, kb } => {
+                        let r = yv + 2.0 * (1.0 - kr) * cr;
+                        let b = yv + 2.0 * (1.0 - kb) * cb;
+                        (r, (yv - kr * r - kb * b) / (1.0 - kr - kb), b)
+                    }
+                    Matrix::Identity => (cr, yv, cb),
+                };
 
                 if let Some(m) = &primaries_matrix {
                     // Convert wide-gamut primaries to sRGB through linear
