@@ -1056,3 +1056,116 @@ fn matches_libheif_on_its_ten_bit_file() {
     assert_eq!(metadata.bit_depth, 10);
     assert!(metadata.has_alpha);
 }
+
+/// A 10-bit picture with an 8-bit 4:2:0 alpha comes out as Rgba16, alpha
+/// scaled to the full 16-bit range.
+#[test]
+fn decodes_ten_bit_with_alpha_to_rgba16() {
+    let items = [
+        TestItem::coded(1, "flat_mid_64_10bit", vec![(false, nclx_601())]),
+        TestItem::coded(
+            2,
+            "flat_gray_64",
+            vec![(
+                false,
+                tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
+            )],
+        ),
+    ];
+    let file = tb::make_heic(&items, 1, &[(*b"auxl", 2, vec![1])]);
+    let image = decode_bytes(&file).expect("decode");
+    assert_eq!((image.channels(), image.bit_depth()), (4, 16));
+    let Pixels::Rgba16(buf) = &image.pixels else {
+        panic!("expected Rgba16");
+    };
+    for p in buf.as_chunks::<4>().0 {
+        assert!((i32::from(p[0]) - 33516).abs() <= 2, "colour {}", p[0]);
+        assert!((i32::from(p[3]) - 128 * 257).abs() <= 257, "alpha {}", p[3]);
+    }
+    let rgba = image.to_rgba8();
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+    assert!((i16::from(rgba[3]) - 128).abs() <= 1);
+}
+
+/// read_metadata predicts the decoded size for every mix of crop, rotation
+/// and mirror, in any order.
+#[test]
+fn metadata_size_matches_decoded_size_for_all_transforms() {
+    let cases: Vec<Props> = vec![
+        vec![],
+        vec![(true, tb::irot(1))],
+        vec![(true, tb::irot(2))],
+        vec![(true, tb::irot(3))],
+        vec![(true, tb::imir(0))],
+        vec![(true, tb::imir(1))],
+        vec![(true, tb::clap(60, 40))],
+        vec![(true, tb::clap(60, 40)), (true, tb::irot(1))],
+        vec![(true, tb::irot(1)), (true, tb::clap(40, 60))],
+        vec![(true, tb::irot(3)), (true, tb::imir(1))],
+        vec![
+            (true, tb::clap(99, 21)),
+            (true, tb::irot(1)),
+            (true, tb::imir(0)),
+        ],
+    ];
+    for transforms in cases {
+        let description = format!("{} transforms", transforms.len());
+        let file = grid_heic("flat_red_64", "flat_blue_64", 100, 50, transforms);
+        let metadata = read_metadata(&file).expect("metadata");
+        let image = decode_bytes(&file).expect("decode");
+        assert_eq!(
+            (metadata.width, metadata.height),
+            (image.width, image.height),
+            "{description}"
+        );
+    }
+}
+
+/// Corrupted and truncated files (committed fixtures with bytes flipped or
+/// cut off) give errors or images, never panics.
+#[test]
+fn mutated_files_never_panic() {
+    let mut files = vec![
+        libheif_file("libheif_grid"),
+        libheif_file("libheif_10bit_alpha"),
+        grid_heic(
+            "flat_red_64",
+            "flat_blue_64",
+            100,
+            50,
+            vec![(true, tb::irot(1))],
+        ),
+    ];
+    files.push(single_item_heic("flat_red_64_444"));
+    let limits = Limits {
+        max_pixels: 1 << 20,
+        max_item_payload_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let exercise = |data: &[u8]| {
+        let _ = decode_bytes_with(data, &limits);
+        let _ = read_metadata(data);
+        let _ = thumbnails(data);
+        let _ = decode_thumbnail_with(data, 0, &limits);
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for file in &files {
+        for len in (0..file.len()).step_by(file.len() / 64 + 1) {
+            exercise(&file[..len]);
+        }
+        for _ in 0..200 {
+            let mut mutated = file.clone();
+            for _ in 0..=next() % 4 {
+                let at = (next() % mutated.len() as u64) as usize;
+                mutated[at] ^= (next() % 255 + 1) as u8;
+            }
+            exercise(&mutated);
+        }
+    }
+}
