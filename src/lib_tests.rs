@@ -837,3 +837,227 @@ fn conversion_helpers() {
     assert_eq!(rgba.len(), 64 * 64 * 4);
     assert_eq!(rgba[3], 255);
 }
+
+/// Property boxes with their essential flags, as `TestItem::props` takes them.
+type Props = Vec<(bool, Vec<u8>)>;
+
+/// A 64x64 blue primary picture (item 1) plus one `thmb`-referenced item per
+/// entry of `thumbs`: `(fixture, extra properties)`, numbered from 10. Extra
+/// properties follow the thumbnail's hvcC and 64x64 ispe.
+fn heic_with_thumbnails(primary_props: Props, thumbs: Vec<(&str, Props)>) -> Vec<u8> {
+    let (hvcc, payload) = fixture_item("flat_blue_64");
+    let mut props = vec![(true, hvcc), (false, tb::ispe(64, 64)), (false, nclx_601())];
+    props.extend(primary_props);
+    let mut items = vec![tb::TestItem {
+        id: 1,
+        item_type: *b"hvc1",
+        payload,
+        props,
+    }];
+    let mut refs = Vec::new();
+    for (i, (fixture, extra)) in thumbs.into_iter().enumerate() {
+        let id = 10 + i as u32;
+        let (hvcc, payload) = fixture_item(fixture);
+        let mut props = vec![(true, hvcc), (false, tb::ispe(64, 64))];
+        props.extend(extra);
+        items.push(tb::TestItem {
+            id,
+            item_type: *b"hvc1",
+            payload,
+            props,
+        });
+        refs.push((*b"thmb", id, vec![1]));
+    }
+    tb::make_heic(&items, 1, &refs)
+}
+
+/// The smallest thumbnail that is large enough wins; none large enough
+/// gives `None`.
+#[test]
+fn decodes_smallest_sufficient_thumbnail() {
+    let file = heic_with_thumbnails(
+        vec![],
+        vec![
+            ("flat_red_64", vec![(false, nclx_601())]),
+            (
+                "flat_green_64",
+                vec![(false, nclx_601()), (true, tb::clap(32, 32))],
+            ),
+        ],
+    );
+    let listed: Vec<(u32, u32)> = thumbnails(&file)
+        .expect("thumbnails")
+        .iter()
+        .map(|t| (t.width, t.height))
+        .collect();
+    assert_eq!(listed, vec![(32, 32), (64, 64)]);
+
+    let small = decode_thumbnail(&file, 0)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_eq!((small.width, small.height), (32, 32));
+    assert!(px(&small, 16, 16)[1] > 200, "{:?}", px(&small, 16, 16));
+
+    let large = decode_thumbnail(&file, 33)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_eq!((large.width, large.height), (64, 64));
+    assert_flat_rgb8(&large, [254, 0, 0], 1);
+
+    assert!(decode_thumbnail(&file, 65).expect("decode").is_none());
+}
+
+#[test]
+fn file_without_thumbnails_gives_none() {
+    let file = single_item_heic("flat_red_64");
+    assert!(thumbnails(&file).expect("thumbnails").is_empty());
+    assert!(decode_thumbnail(&file, 0).expect("decode").is_none());
+}
+
+/// A thumbnail with an essential property we don't understand is not a
+/// candidate; the file still decodes through another thumbnail.
+#[test]
+fn skips_thumbnail_with_unknown_essential_property() {
+    let file = heic_with_thumbnails(
+        vec![],
+        vec![
+            (
+                "flat_green_64",
+                vec![
+                    (true, tb::clap(32, 32)),
+                    (true, tb::plain_box(b"zzzz", &[1, 2, 3])),
+                ],
+            ),
+            ("flat_red_64", vec![(false, nclx_601())]),
+        ],
+    );
+    assert_eq!(thumbnails(&file).expect("thumbnails").len(), 1);
+    let image = decode_thumbnail(&file, 0)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_flat_rgb8(&image, [254, 0, 0], 1);
+}
+
+/// A thumbnail whose payload fails to decode is passed over for the next
+/// larger one, and with none left the answer is `None`, not an error.
+#[test]
+fn falls_back_past_a_thumbnail_that_fails_to_decode() {
+    let (hvcc, _) = fixture_item("flat_green_64");
+    let (hvcc_main, payload_main) = fixture_item("flat_blue_64");
+    let (hvcc_red, payload_red) = fixture_item("flat_red_64");
+    let broken = tb::TestItem {
+        id: 10,
+        item_type: *b"hvc1",
+        payload: vec![0, 0, 0, 4, 0xFF, 0xFF, 0xFF, 0xFF],
+        props: vec![(true, hvcc), (false, tb::ispe(32, 32))],
+    };
+    let main = tb::TestItem {
+        id: 1,
+        item_type: *b"hvc1",
+        payload: payload_main,
+        props: vec![(true, hvcc_main), (false, tb::ispe(64, 64))],
+    };
+    let red = tb::TestItem {
+        id: 11,
+        item_type: *b"hvc1",
+        payload: payload_red,
+        props: vec![
+            (true, hvcc_red),
+            (false, tb::ispe(64, 64)),
+            (false, nclx_601()),
+        ],
+    };
+    let refs = [(*b"thmb", 10, vec![1]), (*b"thmb", 11, vec![1])];
+    let file = tb::make_heic(&[main, broken, red], 1, &refs);
+    let image = decode_thumbnail(&file, 0)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_flat_rgb8(&image, [254, 0, 0], 1);
+
+    let only_broken = tb::make_heic(
+        &[
+            tb::TestItem {
+                id: 1,
+                item_type: *b"hvc1",
+                payload: fixture_item("flat_blue_64").1,
+                props: vec![(true, fixture_item("flat_blue_64").0)],
+            },
+            tb::TestItem {
+                id: 10,
+                item_type: *b"hvc1",
+                payload: vec![0, 0, 0, 4, 0xFF, 0xFF, 0xFF, 0xFF],
+                props: vec![
+                    (true, fixture_item("flat_green_64").0),
+                    (false, tb::ispe(32, 32)),
+                ],
+            },
+        ],
+        1,
+        &[(*b"thmb", 10, vec![1])],
+    );
+    assert!(decode_thumbnail(&only_broken, 0).expect("decode").is_none());
+}
+
+/// A thumbnail carries its own transforms; the primary item's do not apply
+/// to it.
+#[test]
+fn thumbnail_uses_its_own_transforms() {
+    let file = heic_with_thumbnails(
+        vec![(true, tb::irot(1))],
+        vec![("flat_red_64", vec![(true, tb::clap(64, 32))])],
+    );
+    let image = decode_thumbnail(&file, 0)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_eq!((image.width, image.height), (64, 32));
+
+    let file = heic_with_thumbnails(
+        vec![],
+        vec![(
+            "flat_red_64",
+            vec![(true, tb::clap(64, 32)), (true, tb::irot(1))],
+        )],
+    );
+    let listed = thumbnails(&file).expect("thumbnails");
+    assert_eq!((listed[0].width, listed[0].height), (32, 64));
+    let image = decode_thumbnail(&file, 0)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_eq!((image.width, image.height), (32, 64));
+}
+
+/// Like iPhone thumbnails: no nclx box, so the thumbnail's own bitstream
+/// colour drives the conversion.
+#[test]
+fn thumbnail_uses_bitstream_colour_without_nclx() {
+    let file = heic_with_thumbnails(vec![], vec![("flat_full_range_64", vec![])]);
+    let image = decode_thumbnail(&file, 0)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_flat_rgb8(&image, FULL_RANGE_P3_RGB, 1);
+    assert!(image.color.nclx.is_none());
+}
+
+/// `thmb` references to some other item are not thumbnails of the primary.
+#[test]
+fn ignores_thumbnails_of_other_items() {
+    let (hvcc_main, payload_main) = fixture_item("flat_blue_64");
+    let (hvcc_red, payload_red) = fixture_item("flat_red_64");
+    let items = [
+        tb::TestItem {
+            id: 1,
+            item_type: *b"hvc1",
+            payload: payload_main,
+            props: vec![(true, hvcc_main), (false, tb::ispe(64, 64))],
+        },
+        tb::TestItem {
+            id: 10,
+            item_type: *b"hvc1",
+            payload: payload_red,
+            props: vec![(true, hvcc_red), (false, tb::ispe(64, 64))],
+        },
+    ];
+    let file = tb::make_heic(&items, 1, &[(*b"thmb", 10, vec![7])]);
+    assert!(thumbnails(&file).expect("thumbnails").is_empty());
+    assert!(decode_thumbnail(&file, 0).expect("decode").is_none());
+}

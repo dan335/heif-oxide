@@ -68,6 +68,17 @@ pub fn imir(axis: u8) -> Vec<u8> {
     plain_box(b"imir", &[axis & 0x1])
 }
 
+/// A centred `clap` (clean aperture) property box cropping to
+/// `width` x `height`.
+pub fn clap(width: u32, height: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (n, d) in [(width, 1), (height, 1), (0, 1), (0, 1)] {
+        body.extend_from_slice(&be32(n));
+        body.extend_from_slice(&be32(d));
+    }
+    plain_box(b"clap", &body)
+}
+
 /// A `colr` nclx property box.
 pub fn colr_nclx(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Vec<u8> {
     let mut body = Vec::new();
