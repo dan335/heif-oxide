@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-20
+
+No API changes: upgrading means changing `heif-oxide = "0.2"` to `"0.3"`.
+The minor version marks a change in decoded pixels for files that declare
+no colour matrix, or an unspecified one (see below). iPhone photos signal
+their colour in the HEVC bitstream and decode exactly as in 0.2.1.
 
 ### Changed
 
