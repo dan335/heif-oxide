@@ -1137,8 +1137,12 @@ fn mutated_files_never_panic() {
         ),
     ];
     files.push(single_item_heic("flat_red_64_444"));
+    // Below the size that decodes on several threads: a corrupt picture
+    // decoded with threads runs to its end before reporting the error,
+    // which makes hundreds of them slow in a debug build.
+    // `corrupt_threaded_picture_is_an_error` covers that path.
     let limits = Limits {
-        max_pixels: 1 << 20,
+        max_pixels: 1 << 19,
         max_item_payload_bytes: 1 << 20,
         ..Limits::default()
     };
@@ -1168,4 +1172,42 @@ fn mutated_files_never_panic() {
             exercise(&mutated);
         }
     }
+}
+
+/// A 1024x1024 single picture is large enough to decode on several
+/// threads, and comes out the same as on one.
+#[test]
+fn decodes_large_single_picture_on_threads() {
+    let image = decode_bytes(&libheif_file("libheif_1024")).expect("decode");
+    assert_eq!((image.width, image.height), (1024, 1024));
+    // The pattern: red rises left to right, green top to bottom.
+    assert!(px(&image, 0, 0)[0] < 16, "{:?}", px(&image, 0, 0));
+    assert!(px(&image, 1023, 0)[0] > 240, "{:?}", px(&image, 1023, 0));
+    assert!(px(&image, 0, 1023)[1] > 240, "{:?}", px(&image, 0, 1023));
+
+    let file = libheif_file("libheif_1024");
+    let container = boxes::parse(&file).expect("parse");
+    let id = container.primary_item;
+    let threaded = crate::decode::decode_coded_item(&container, id, &Limits::default(), true)
+        .expect("threaded");
+    let single = crate::decode::decode_coded_item(&container, id, &Limits::default(), false)
+        .expect("single thread");
+    assert!(threaded.y == single.y && threaded.u == single.u && threaded.v == single.v);
+}
+
+/// Slice data errors in a picture decoded on several threads surface after
+/// the decode finishes, and still fail it.
+#[test]
+fn corrupt_threaded_picture_is_an_error() {
+    let mut file = libheif_file("libheif_1024");
+    let container = boxes::parse(&file).expect("parse");
+    let location = &container.locations[&container.primary_item];
+    let (offset, length) = location.extents[0];
+    let start = (location.base_offset + offset) as usize;
+    let end = start + length as usize;
+    // Keep the first NAL's length prefix and slice header; scramble the rest.
+    for byte in &mut file[start + 64..end] {
+        *byte ^= 0x5A;
+    }
+    assert!(decode_bytes(&file).is_err());
 }

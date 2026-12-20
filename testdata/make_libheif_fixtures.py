@@ -10,6 +10,8 @@ Writes, next to this script:
   orientation 6 (which libheif writes as irot), with a 48-pixel thumbnail.
 - libheif_10bit_alpha.heic: a 10-bit 96x64 pattern with an alpha gradient,
   stored as a single picture.
+- libheif_1024.heic: a 1024x1024 8-bit pattern as one picture, large enough
+  that heif-oxide decodes it on several threads. No reference file.
 - libheif_*.ref: libheif's own decode of each file, every 4th pixel of
   every 4th row, 8-bit RGB (or 16-bit big-endian RGBA for the 10-bit file),
   preceded by a little header: width and height as u16 big-endian.
@@ -89,7 +91,15 @@ def ten_bit_alpha_fixture():
     write_reference(HERE / "libheif_10bit_alpha.ref", width, height, rows, ">HHHH")
 
 
+def large_fixture():
+    size = 1024
+    image = Image.new("RGB", (size, size))
+    image.putdata(pattern(size, size, 255))
+    pillow_heif.from_pillow(image).save(HERE / "libheif_1024.heic", quality=50)
+
+
 if __name__ == "__main__":
     print("libheif", pillow_heif.libheif_version())
     grid_fixture()
     ten_bit_alpha_fixture()
+    large_fixture()

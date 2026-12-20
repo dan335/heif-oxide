@@ -106,7 +106,7 @@ pub fn decode_grid(
     parallel::for_each_chunk(&mut slots, tiles_per_thread, |chunk_index, chunk| {
         let first = chunk_index * tiles_per_thread;
         for (slot, tile_id) in chunk.iter_mut().zip(&tiles[first..]) {
-            *slot = Some(decode_coded_item(container, *tile_id, tile_limits, 1));
+            *slot = Some(decode_coded_item(container, *tile_id, tile_limits, false));
         }
     });
     let decoded = slots

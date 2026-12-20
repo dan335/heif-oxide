@@ -95,8 +95,7 @@ pub fn decode_item_yuv(
     check_declared_pixels(container, item_id, limits)?;
     match &container.item(item_id)?.item_type {
         b"hvc1" => {
-            let threads = parallel::thread_count();
-            let yuv = decode_coded_item(container, item_id, limits, threads)?;
+            let yuv = decode_coded_item(container, item_id, limits, true)?;
             let (w, h) = (yuv.width, yuv.height);
             Ok((yuv, w, h))
         }
@@ -132,12 +131,18 @@ fn check_declared_pixels(
     Ok(())
 }
 
-/// Decode one `hvc1` coded item via rust_h265, on up to `threads` threads.
+/// Pictures smaller than this decode on one thread: starting the decoder's
+/// worker threads costs more than a small picture takes to decode.
+const MIN_THREADED_PIXELS: u64 = 1 << 20;
+
+/// Decode one `hvc1` coded item via rust_h265. With `threaded`, a large
+/// picture's rows are split across threads (grid tiles pass `false`: the
+/// tiles themselves already run in parallel).
 pub fn decode_coded_item(
     container: &Container<'_>,
     item_id: u32,
     limits: &Limits,
-    threads: usize,
+    threaded: bool,
 ) -> Result<YuvImage, HeifError> {
     check_essential_properties(container, item_id)?;
     let record = container
@@ -146,11 +151,18 @@ pub fn decode_coded_item(
     let config = hevc::parse_hvcc(record)?;
     let payload = container.item_payload(item_id)?;
     let annex_b = hevc::build_annex_b(&config, &payload)?;
+    let sps = config.sps();
+    let large =
+        sps.is_some_and(|sps| u64::from(sps.width) * u64::from(sps.height) >= MIN_THREADED_PIXELS);
+    let threads = if threaded && large {
+        parallel::thread_count()
+    } else {
+        1
+    };
     let frame = hevc::decode_first_frame(&annex_b, limits, threads)?;
     // The frame reports only the luma depth; chroma's comes from the SPS
     // (trusted only when it agrees with the frame on luma).
-    let chroma_bit_depth = config
-        .sps()
+    let chroma_bit_depth = sps
         .filter(|sps| sps.bit_depth_luma == frame.bit_depth)
         .map_or(frame.bit_depth, |sps| sps.bit_depth_chroma);
     YuvImage::from_frame(&frame, chroma_bit_depth)

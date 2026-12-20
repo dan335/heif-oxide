@@ -8,10 +8,12 @@
   are unspecified or unsupported, now decode with the BT.601 matrix rather
   than BT.709, as libheif does. `Nclx::default()` reports matrix 6. Pixel
   output changes for such files.
-- Single-picture items (non-grid files, thumbnails) decode on several
-  threads: rust_h265 splits the picture's CTB rows when the stream uses
-  wavefront parallel processing (x265's default). A 12 MP single picture
-  decodes about twice as fast.
+- Single pictures of a megapixel or more (non-grid files) decode on
+  several threads: rust_h265 splits the picture's CTB rows when the stream
+  uses wavefront parallel processing (x265's default). A 12 MP single
+  picture decodes about twice as fast. Small pictures such as thumbnails
+  stay on one thread. A corrupt picture decoded this way is decoded to its
+  end before the error is returned.
 - An item without `ispe` (which the spec requires, but some writers omit)
   takes its size from the HEVC SPS. `read_metadata` now accepts such files,
   and the pixel limit applies to them before decoding (`ImageTooLarge`
