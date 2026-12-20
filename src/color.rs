@@ -1,13 +1,16 @@
-//! Pixel pipeline: YUV 4:2:0 planes → interleaved RGB.
+//! Colour: choosing an item's colour description, and converting planar
+//! YCbCr to interleaved display-ready RGB.
 //!
-//! Decoded HEVC frames arrive as planar YCbCr 4:2:0 (8- or 10/12-bit). This
-//! module holds them in a uniform u16-plane representation (so grid tiles can
-//! be blitted into one canvas regardless of storage width), then converts to
-//! interleaved RGB using the `colr`/nclx colour description (or, when the
-//! container has none, the equivalent fields from the HEVC SPS VUI):
+//! Decoded HEVC frames arrive as planar YCbCr, 4:2:0 or 4:4:4, 8 to 12 bits.
+//! This module holds them in a uniform u16-plane representation (so grid
+//! tiles can be blitted into one canvas regardless of storage width), then
+//! converts to interleaved RGB using the `colr`/nclx colour description (or,
+//! when the container has none, the equivalent fields from the HEVC SPS
+//! VUI):
 //!
-//! - matrix coefficients (BT.601 / BT.709 / BT.2020) and full/limited range
-//!   select the YCbCr→R'G'B' math;
+//! - matrix coefficients (BT.601 / BT.709 / BT.2020, identity, and others;
+//!   unspecified means BT.601) and full/limited range select the
+//!   YCbCr→R'G'B' math;
 //! - colour primaries 12 (Display P3 — the iPhone default) and 9 (BT.2020)
 //!   are converted to sRGB primaries through linear light, so output is
 //!   always display-ready sRGB;
@@ -15,8 +18,8 @@
 //!   for Apple files, which tag transfer 13 = sRGB; a reasonable
 //!   approximation for BT.709-tagged content).
 //!
-//! Chroma is upsampled bilinearly assuming HEVC's default siting (co-sited
-//! with luma horizontally on the left, centred vertically).
+//! 4:2:0 chroma is upsampled bilinearly assuming HEVC's default siting
+//! (co-sited with luma horizontally on the left, centred vertically).
 
 use rust_h265::Frame;
 

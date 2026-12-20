@@ -69,10 +69,9 @@ pub enum ColorProperty {
 pub enum Property {
     /// HEVCDecoderConfigurationRecord — raw bytes, parsed later by `hvcc`.
     HvcC(Vec<u8>),
-    /// Nominal (pre-transform) width/height of the item. Informational —
-    /// decode uses the codestream's (conformance-cropped) dimensions and
-    /// the grid payload's output size as the authoritative geometry.
-    #[allow(dead_code)]
+    /// Declared (pre-transform) width/height of the item. Used for
+    /// metadata and for limit checks before decoding; the decoded picture
+    /// uses the codestream's (conformance-cropped) dimensions.
     Ispe {
         width: u32,
         height: u32,

@@ -53,6 +53,8 @@
 //! - HDR transfer functions (PQ/HLG) are not tone-mapped; wide-gamut
 //!   primaries are converted to sRGB assuming an sRGB-like transfer.
 
+#![forbid(unsafe_code)]
+
 mod alpha;
 mod boxes;
 mod bytes;

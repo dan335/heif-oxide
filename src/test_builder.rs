@@ -7,8 +7,8 @@
 //! Deliberately independent of the parser's internals — it writes boxes
 //! straight from the ISO 14496-12 / 23008-12 wire layout, so a shared
 //! misconception between builder and parser is at least a *second* reading
-//! of the spec, and the end-to-end tests double-check against real-file
-//! behaviour (a committed iPhone-style fixture).
+//! of the spec. A file muxed by libheif (`testdata/libheif_*.heic`) checks
+//! both against an independent writer.
 
 /// One item to place in the file.
 pub struct TestItem {

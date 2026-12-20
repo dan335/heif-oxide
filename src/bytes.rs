@@ -105,8 +105,9 @@ impl<'a> Reader<'a> {
         Ok((version, flags))
     }
 
-    /// Read a NUL-terminated UTF-8 string (used by `infe` item names).
-    /// Consumes through the terminator; unterminated data consumes to the end.
+    /// Read a NUL-terminated UTF-8 string (the `auxC` type URN); invalid
+    /// UTF-8 reads as empty. Consumes through the terminator; unterminated
+    /// data consumes to the end.
     pub fn c_string(&mut self) -> Result<&'a str, HeifError> {
         let start = self.pos;
         while self.pos < self.data.len() && self.data[self.pos] != 0 {
