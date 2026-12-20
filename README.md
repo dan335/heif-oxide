@@ -90,12 +90,12 @@ non-exhaustive, so downstream matches need a wildcard arm.
 
 | Feature | Status |
 | --- | --- |
-| Single-picture `hvc1` items | ✅ |
+| Single-picture `hvc1` items | ✅ rows decoded in parallel (wavefront) when the stream allows it |
 | Grid-tiled images (every iPhone photo) | ✅ tiles decoded in parallel |
 | 8-bit and 10-bit HEVC (Main / Main 10) | ✅ 10-bit → 16-bit output |
 | 4:2:0 and 4:4:4 chroma | ✅ 4:4:4 decodes with full-resolution chroma (some edited iPhone photos use it); 4:2:2 is rejected |
 | Orientation (`irot` / `imir` / `clap`) | ✅ applied in `ipma` order |
-| BT.601 / BT.709 / BT.2020 matrices, full & limited range | ✅ |
+| BT.601 / BT.709 / BT.2020 and identity (GBR) matrices, full & limited range | ✅ unspecified matrices decode as BT.601, like libheif |
 | Colour signalling from `colr` nclx, else the HEVC bitstream (SPS VUI) | ✅ iPhone photos carry only the latter |
 | Display P3 → sRGB conversion (iPhone default) | ✅ linear-light 3×3 |
 | Embedded thumbnails (`thmb`) | ✅ `decode_thumbnail`, with the thumbnail's own orientation and colour |

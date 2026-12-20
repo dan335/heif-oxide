@@ -3,14 +3,11 @@
 //! plane values) wrapped into HEIC containers by `test_builder`.
 
 use super::*;
+use crate::alpha::decode_alpha_plane;
 use crate::test_builder as tb;
+use crate::{boxes, hevc};
 
-/// Load a committed Annex B fixture and split it into (hvcC box, payload).
-fn fixture_item(name: &str) -> (Vec<u8>, Vec<u8>) {
-    let path = format!("{}/testdata/{name}.h265", env!("CARGO_MANIFEST_DIR"));
-    let annex_b = std::fs::read(path).expect("read fixture");
-    tb::annex_b_to_item(&annex_b)
-}
+use tb::{fixture_item, TestItem};
 
 /// BT.601 limited-range nclx — matches how the flat fixtures were authored.
 fn nclx_601() -> Vec<u8> {
@@ -37,7 +34,7 @@ fn assert_flat_rgb8(image: &DecodedImage, expected: [u8; 3], tolerance: i16) {
 /// Build a single-`hvc1` HEIC around a fixture codestream.
 fn single_item_heic(fixture: &str) -> Vec<u8> {
     let (hvcc, payload) = fixture_item(fixture);
-    let items = [tb::TestItem {
+    let items = [TestItem {
         id: 1,
         item_type: *b"hvc1",
         payload,
@@ -63,19 +60,14 @@ fn grid_heic(
     ];
     grid_props.extend(extra_grid_props);
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"grid",
-            payload: tb::grid_payload(1, 2, out_w, out_h),
-            props: grid_props,
-        },
-        tb::TestItem {
+        TestItem::grid(1, (1, 2), (out_w, out_h), grid_props),
+        TestItem {
             id: 2,
             item_type: *b"hvc1",
             payload: payload_l,
             props: vec![(true, hvcc_l), (false, tb::ispe(64, 64))],
         },
-        tb::TestItem {
+        TestItem {
             id: 3,
             item_type: *b"hvc1",
             payload: payload_r,
@@ -178,13 +170,11 @@ fn applies_grid_mirror() {
 /// A 10-bit source comes out as full-scale Rgb16.
 #[test]
 fn decodes_ten_bit_to_rgb16() {
-    let (hvcc, payload) = fixture_item("flat_mid_64_10bit");
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload,
-        props: vec![(true, hvcc), (false, nclx_601())],
-    }];
+    let items = [TestItem::coded(
+        1,
+        "flat_mid_64_10bit",
+        vec![(false, nclx_601())],
+    )];
     let image = decode_bytes(&tb::make_heic(&items, 1, &[])).expect("decode");
     assert_eq!(image.bit_depth(), 16);
     let Pixels::Rgb16(buf) = &image.pixels else {
@@ -199,27 +189,16 @@ fn decodes_ten_bit_to_rgb16() {
 /// A 4:2:0-coded alpha auxiliary is decoded and interleaved.
 #[test]
 fn decodes_alpha_auxiliary() {
-    let (hvcc_main, payload_main) = fixture_item("flat_red_64");
-    let (hvcc_alpha, payload_alpha) = fixture_item("flat_gray_64");
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"hvc1",
-            payload: payload_main,
-            props: vec![(true, hvcc_main), (false, nclx_601())],
-        },
-        tb::TestItem {
-            id: 2,
-            item_type: *b"hvc1",
-            payload: payload_alpha,
-            props: vec![
-                (true, hvcc_alpha),
-                (
-                    false,
-                    tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
-                ),
-            ],
-        },
+        TestItem::coded(1, "flat_red_64", vec![(false, nclx_601())]),
+        TestItem::coded(
+            2,
+            "flat_gray_64",
+            vec![(
+                false,
+                tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
+            )],
+        ),
     ];
     let file = tb::make_heic(&items, 1, &[(*b"auxl", 2, vec![1])]);
     let image = decode_bytes(&file).expect("decode");
@@ -237,13 +216,8 @@ fn decodes_alpha_auxiliary() {
 #[test]
 fn rejects_amplifying_grids_before_decoding() {
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"grid",
-            payload: tb::grid_payload(1, 2, 128, 64),
-            props: vec![],
-        },
-        tb::TestItem {
+        TestItem::grid(1, (1, 2), (128, 64), vec![]),
+        TestItem {
             id: 2,
             item_type: *b"hvc1",
             payload: vec![0; 16],
@@ -256,31 +230,21 @@ fn rejects_amplifying_grids_before_decoding() {
         Err(HeifError::Invalid(message)) if message.contains("duplicate tile")
     ));
 
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"grid",
-        payload: tb::grid_payload(33, 33, 1, 1),
-        props: vec![],
-    }];
+    let items = [TestItem::grid(1, (33, 33), (1, 1), vec![])];
     assert!(matches!(
         decode_bytes(&tb::make_heic(&items, 1, &[])),
         Err(HeifError::Invalid(message)) if message.contains("maximum is 1024")
     ));
 
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"grid",
-            payload: tb::grid_payload(1, 2, 1, 1),
-            props: vec![],
-        },
-        tb::TestItem {
+        TestItem::grid(1, (1, 2), (1, 1), vec![]),
+        TestItem {
             id: 2,
             item_type: *b"hvc1",
             payload: vec![0; 16],
             props: vec![(false, tb::ispe(10_000, 10_000))],
         },
-        tb::TestItem {
+        TestItem {
             id: 3,
             item_type: *b"hvc1",
             payload: vec![0; 16],
@@ -296,21 +260,30 @@ fn rejects_amplifying_grids_before_decoding() {
 
 #[test]
 fn rejects_excessive_transforms_before_decoding() {
-    let items = [tb::TestItem {
+    let (hvcc, _) = fixture_item("flat_red_64");
+    let mut props = vec![(true, hvcc), (false, tb::ispe(64, 64))];
+    props.extend((0..5).map(|_| (false, tb::irot(1))));
+    let items = [TestItem {
         id: 1,
         item_type: *b"hvc1",
         payload: vec![0; 16],
-        props: (0..5).map(|_| (false, tb::irot(1))).collect(),
+        props,
     }];
+    let file = tb::make_heic(&items, 1, &[]);
     assert!(matches!(
-        decode_bytes(&tb::make_heic(&items, 1, &[])),
+        decode_bytes(&file),
+        Err(HeifError::Invalid(message)) if message.contains("5 transforms")
+    ));
+    // read_metadata applies the same check.
+    assert!(matches!(
+        read_metadata(&file),
         Err(HeifError::Invalid(message)) if message.contains("5 transforms")
     ));
 }
 
 #[test]
 fn rejects_oversized_image_before_decoding() {
-    let items = [tb::TestItem {
+    let items = [TestItem {
         id: 1,
         item_type: *b"hvc1",
         payload: vec![0; 16],
@@ -374,13 +347,11 @@ fn decodes_image_at_pixel_limit() {
 
 #[test]
 fn rejects_spoofed_dimensions_using_bitstream_pixel_limit() {
-    let (hvcc, payload) = fixture_item("flat_red_64");
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload,
-        props: vec![(true, hvcc), (false, tb::ispe(8, 8))],
-    }];
+    let items = [TestItem::coded(
+        1,
+        "flat_red_64",
+        vec![(false, tb::ispe(8, 8))],
+    )];
     let file = tb::make_heic(&items, 1, &[]);
     assert_eq!(decode_bytes(&file).expect("decode").width, 64);
     let limits = Limits {
@@ -398,15 +369,11 @@ fn rejects_spoofed_dimensions_using_bitstream_pixel_limit() {
     ));
 }
 
+/// Without `ispe`, the SPS's picture size stands in for the declared size,
+/// so the limit still applies before decoding.
 #[test]
-fn enforces_bitstream_pixel_limit_without_ispe() {
-    let (hvcc, payload) = fixture_item("flat_red_64");
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload,
-        props: vec![(true, hvcc), (false, nclx_601())],
-    }];
+fn enforces_pixel_limit_without_ispe() {
+    let items = [TestItem::coded(1, "flat_red_64", vec![(false, nclx_601())])];
     let file = tb::make_heic(&items, 1, &[]);
     let limits = Limits {
         max_pixels: 256,
@@ -414,8 +381,14 @@ fn enforces_bitstream_pixel_limit_without_ispe() {
     };
     assert!(matches!(
         decode_bytes_with(&file, &limits),
-        Err(HeifError::Codec(_))
+        Err(HeifError::ImageTooLarge {
+            width: 64,
+            height: 64,
+            max_pixels: 256,
+        })
     ));
+    let metadata = read_metadata(&file).expect("metadata without ispe");
+    assert_eq!((metadata.width, metadata.height), (64, 64));
     let image = decode_bytes(&file).expect("decode without ispe");
     assert_eq!((image.width, image.height), (64, 64));
     assert_flat_rgb8(&image, [254, 0, 0], 1);
@@ -423,20 +396,9 @@ fn enforces_bitstream_pixel_limit_without_ispe() {
 
 #[test]
 fn enforces_bitstream_pixel_limit_on_grid_tiles() {
-    let (hvcc, payload) = fixture_item("flat_red_64");
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"grid",
-            payload: tb::grid_payload(1, 1, 8, 8),
-            props: vec![],
-        },
-        tb::TestItem {
-            id: 2,
-            item_type: *b"hvc1",
-            payload,
-            props: vec![(true, hvcc), (false, tb::ispe(8, 8))],
-        },
+        TestItem::grid(1, (1, 1), (8, 8), vec![]),
+        TestItem::coded(2, "flat_red_64", vec![(false, tb::ispe(8, 8))]),
     ];
     let file = tb::make_heic(&items, 1, &[(*b"dimg", 1, vec![2])]);
     let image = decode_bytes(&file).expect("decode");
@@ -458,26 +420,15 @@ fn enforces_bitstream_pixel_limit_on_grid_tiles() {
 
 #[test]
 fn enforces_actual_grid_aggregate_before_cropping() {
-    let (hvcc, payload) = fixture_item("flat_red_64");
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"grid",
-            payload: tb::grid_payload(1, 2, 8, 8),
-            props: vec![(false, tb::ispe(8, 8)), (false, nclx_601())],
-        },
-        tb::TestItem {
-            id: 2,
-            item_type: *b"hvc1",
-            payload: payload.clone(),
-            props: vec![(true, hvcc.clone()), (false, tb::ispe(8, 8))],
-        },
-        tb::TestItem {
-            id: 3,
-            item_type: *b"hvc1",
-            payload,
-            props: vec![(true, hvcc), (false, tb::ispe(8, 8))],
-        },
+        TestItem::grid(
+            1,
+            (1, 2),
+            (8, 8),
+            vec![(false, tb::ispe(8, 8)), (false, nclx_601())],
+        ),
+        TestItem::coded(2, "flat_red_64", vec![(false, tb::ispe(8, 8))]),
+        TestItem::coded(3, "flat_red_64", vec![(false, tb::ispe(8, 8))]),
     ];
     let file = tb::make_heic(&items, 1, &[(*b"dimg", 1, vec![2, 3])]);
     let mut limits = Limits {
@@ -496,27 +447,16 @@ fn enforces_actual_grid_aggregate_before_cropping() {
 
 #[test]
 fn propagates_pixel_limit_to_alpha_decoder() {
-    let (hvcc_main, payload_main) = fixture_item("flat_red_64");
-    let (hvcc_alpha, payload_alpha) = fixture_item("flat_gray_64");
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"hvc1",
-            payload: payload_main,
-            props: vec![(true, hvcc_main), (false, nclx_601())],
-        },
-        tb::TestItem {
-            id: 2,
-            item_type: *b"hvc1",
-            payload: payload_alpha,
-            props: vec![
-                (true, hvcc_alpha),
-                (
-                    false,
-                    tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
-                ),
-            ],
-        },
+        TestItem::coded(1, "flat_red_64", vec![(false, nclx_601())]),
+        TestItem::coded(
+            2,
+            "flat_gray_64",
+            vec![(
+                false,
+                tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
+            )],
+        ),
     ];
     let file = tb::make_heic(&items, 1, &[(*b"auxl", 2, vec![1])]);
     let container = boxes::parse(&file).expect("parse");
@@ -535,12 +475,12 @@ fn propagates_pixel_limit_to_alpha_decoder() {
 
 #[test]
 fn rejects_grid_output_above_pixel_limit_before_decoding() {
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"grid",
-        payload: tb::grid_payload(1, 1, 65, 64),
-        props: vec![(false, tb::ispe(8, 8))],
-    }];
+    let items = [TestItem::grid(
+        1,
+        (1, 1),
+        (65, 64),
+        vec![(false, tb::ispe(8, 8))],
+    )];
     let limits = Limits {
         max_pixels: 64 * 64,
         ..Limits::default()
@@ -588,14 +528,12 @@ fn enforces_custom_grid_tile_limit() {
 
 #[test]
 fn enforces_custom_item_payload_limit() {
-    let (hvcc, payload) = fixture_item("flat_red_64");
-    let payload_len = payload.len();
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload,
-        props: vec![(true, hvcc), (false, tb::ispe(64, 64)), (false, nclx_601())],
-    }];
+    let payload_len = fixture_item("flat_red_64").1.len();
+    let items = [TestItem::coded(
+        1,
+        "flat_red_64",
+        vec![(false, tb::ispe(64, 64)), (false, nclx_601())],
+    )];
     let file = tb::make_heic(&items, 1, &[]);
     let mut limits = Limits {
         max_item_payload_bytes: payload_len - 1,
@@ -613,7 +551,7 @@ fn enforces_custom_item_payload_limit() {
 #[test]
 fn reads_metadata_without_decoding_pixels() {
     let (hvcc, _) = fixture_item("flat_red_64");
-    let items = [tb::TestItem {
+    let items = [TestItem {
         id: 1,
         item_type: *b"hvc1",
         payload: vec![0xFF],
@@ -642,28 +580,25 @@ fn reads_grid_metadata_with_orientation() {
 
 #[test]
 fn reads_ten_bit_and_alpha_metadata() {
+    // Make the hvcC claim 8 bits: the SPS inside it says 10, and wins.
     let (mut hvcc_main, payload_main) = fixture_item("flat_mid_64_10bit");
-    hvcc_main[25] = 0xFA;
-    let (hvcc_alpha, payload_alpha) = fixture_item("flat_gray_64");
+    assert_eq!(hvcc_main[8 + 17], 0xFA, "builder writes the SPS bit depth");
+    hvcc_main[8 + 17] = 0xF8;
     let items = [
-        tb::TestItem {
+        TestItem {
             id: 1,
             item_type: *b"hvc1",
             payload: payload_main,
             props: vec![(true, hvcc_main), (false, tb::ispe(64, 64))],
         },
-        tb::TestItem {
-            id: 2,
-            item_type: *b"hvc1",
-            payload: payload_alpha,
-            props: vec![
-                (true, hvcc_alpha),
-                (
-                    false,
-                    tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
-                ),
-            ],
-        },
+        TestItem::coded(
+            2,
+            "flat_gray_64",
+            vec![(
+                false,
+                tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
+            )],
+        ),
     ];
     let file = tb::make_heic(&items, 1, &[(*b"auxl", 2, vec![1])]);
     let metadata = read_metadata(&file).expect("metadata");
@@ -674,7 +609,7 @@ fn reads_ten_bit_and_alpha_metadata() {
 /// Non-HEVC primary items are rejected with the codec named.
 #[test]
 fn rejects_av01_item() {
-    let items = [tb::TestItem {
+    let items = [TestItem {
         id: 1,
         item_type: *b"av01",
         payload: vec![0; 16],
@@ -689,13 +624,11 @@ fn rejects_av01_item() {
 /// Unknown *essential* properties abort the decode (spec-required).
 #[test]
 fn rejects_unknown_essential_property() {
-    let (hvcc, payload) = fixture_item("flat_red_64");
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload,
-        props: vec![(true, hvcc), (true, tb::plain_box(b"zzzz", &[1, 2, 3]))],
-    }];
+    let items = [TestItem::coded(
+        1,
+        "flat_red_64",
+        vec![(true, tb::plain_box(b"zzzz", &[1, 2, 3]))],
+    )];
     match decode_bytes(&tb::make_heic(&items, 1, &[])) {
         Err(HeifError::Unsupported(msg)) => assert!(msg.contains("zzzz"), "{msg}"),
         other => panic!("expected Unsupported, got {:?}", other.err()),
@@ -705,18 +638,12 @@ fn rejects_unknown_essential_property() {
 /// Corrupt HEVC payload bytes surface as a codec error, not a panic.
 #[test]
 fn corrupt_payload_is_an_error() {
-    let (hvcc, mut payload) = fixture_item("flat_red_64");
+    let mut item = TestItem::coded(1, "flat_red_64", vec![]);
     // Scramble the slice data (keep the first length prefix plausible).
-    for b in payload.iter_mut().skip(8) {
+    for b in item.payload.iter_mut().skip(8) {
         *b ^= 0xA5;
     }
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload,
-        props: vec![(true, hvcc)],
-    }];
-    assert!(decode_bytes(&tb::make_heic(&items, 1, &[])).is_err());
+    assert!(decode_bytes(&tb::make_heic(&[item], 1, &[])).is_err());
 }
 
 /// A 4:4:4 codestream decodes to the same red as its 4:2:0 twin.
@@ -756,13 +683,11 @@ const FULL_RANGE_P3_RGB: [u8; 3] = [114, 38, 22];
 /// the bitstream's VUI instead of assuming limited-range BT.709.
 #[test]
 fn bitstream_colour_is_used_without_nclx() {
-    let (hvcc, payload) = fixture_item("flat_full_range_64");
-    let items = [tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload,
-        props: vec![(true, hvcc), (false, tb::ispe(64, 64))],
-    }];
+    let items = [TestItem::coded(
+        1,
+        "flat_full_range_64",
+        vec![(false, tb::ispe(64, 64))],
+    )];
     let image = decode_bytes(&tb::make_heic(&items, 1, &[])).expect("decode");
     assert_flat_rgb8(&image, FULL_RANGE_P3_RGB, 1);
     // `color.nclx` reports the container, which declared nothing.
@@ -773,28 +698,16 @@ fn bitstream_colour_is_used_without_nclx() {
 /// tiles' VUI still drives the conversion.
 #[test]
 fn bitstream_colour_is_used_for_grid_with_icc_only() {
-    let (hvcc_l, payload_l) = fixture_item("flat_full_range_64");
-    let (hvcc_r, payload_r) = fixture_item("flat_full_range_64");
     let icc = tb::plain_box(b"colr", b"prof\0\0\0\0");
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"grid",
-            payload: tb::grid_payload(1, 2, 100, 50),
-            props: vec![(false, tb::ispe(100, 50)), (false, icc)],
-        },
-        tb::TestItem {
-            id: 2,
-            item_type: *b"hvc1",
-            payload: payload_l,
-            props: vec![(true, hvcc_l), (false, tb::ispe(64, 64))],
-        },
-        tb::TestItem {
-            id: 3,
-            item_type: *b"hvc1",
-            payload: payload_r,
-            props: vec![(true, hvcc_r), (false, tb::ispe(64, 64))],
-        },
+        TestItem::grid(
+            1,
+            (1, 2),
+            (100, 50),
+            vec![(false, tb::ispe(100, 50)), (false, icc)],
+        ),
+        TestItem::coded(2, "flat_full_range_64", vec![(false, tb::ispe(64, 64))]),
+        TestItem::coded(3, "flat_full_range_64", vec![(false, tb::ispe(64, 64))]),
     ];
     let file = tb::make_heic(&items, 1, &[(*b"dimg", 1, vec![2, 3])]);
     let image = decode_bytes(&file).expect("decode");
@@ -848,7 +761,7 @@ fn heic_with_thumbnails(primary_props: Props, thumbs: Vec<(&str, Props)>) -> Vec
     let (hvcc, payload) = fixture_item("flat_blue_64");
     let mut props = vec![(true, hvcc), (false, tb::ispe(64, 64)), (false, nclx_601())];
     props.extend(primary_props);
-    let mut items = vec![tb::TestItem {
+    let mut items = vec![TestItem {
         id: 1,
         item_type: *b"hvc1",
         payload,
@@ -860,7 +773,7 @@ fn heic_with_thumbnails(primary_props: Props, thumbs: Vec<(&str, Props)>) -> Vec
         let (hvcc, payload) = fixture_item(fixture);
         let mut props = vec![(true, hvcc), (false, tb::ispe(64, 64))];
         props.extend(extra);
-        items.push(tb::TestItem {
+        items.push(TestItem {
             id,
             item_type: *b"hvc1",
             payload,
@@ -943,30 +856,18 @@ fn skips_thumbnail_with_unknown_essential_property() {
 #[test]
 fn falls_back_past_a_thumbnail_that_fails_to_decode() {
     let (hvcc, _) = fixture_item("flat_green_64");
-    let (hvcc_main, payload_main) = fixture_item("flat_blue_64");
-    let (hvcc_red, payload_red) = fixture_item("flat_red_64");
-    let broken = tb::TestItem {
+    let broken = TestItem {
         id: 10,
         item_type: *b"hvc1",
         payload: vec![0, 0, 0, 4, 0xFF, 0xFF, 0xFF, 0xFF],
         props: vec![(true, hvcc), (false, tb::ispe(32, 32))],
     };
-    let main = tb::TestItem {
-        id: 1,
-        item_type: *b"hvc1",
-        payload: payload_main,
-        props: vec![(true, hvcc_main), (false, tb::ispe(64, 64))],
-    };
-    let red = tb::TestItem {
-        id: 11,
-        item_type: *b"hvc1",
-        payload: payload_red,
-        props: vec![
-            (true, hvcc_red),
-            (false, tb::ispe(64, 64)),
-            (false, nclx_601()),
-        ],
-    };
+    let main = TestItem::coded(1, "flat_blue_64", vec![(false, tb::ispe(64, 64))]);
+    let red = TestItem::coded(
+        11,
+        "flat_red_64",
+        vec![(false, tb::ispe(64, 64)), (false, nclx_601())],
+    );
     let refs = [(*b"thmb", 10, vec![1]), (*b"thmb", 11, vec![1])];
     let file = tb::make_heic(&[main, broken, red], 1, &refs);
     let image = decode_thumbnail(&file, 0)
@@ -976,13 +877,13 @@ fn falls_back_past_a_thumbnail_that_fails_to_decode() {
 
     let only_broken = tb::make_heic(
         &[
-            tb::TestItem {
+            TestItem {
                 id: 1,
                 item_type: *b"hvc1",
                 payload: fixture_item("flat_blue_64").1,
                 props: vec![(true, fixture_item("flat_blue_64").0)],
             },
-            tb::TestItem {
+            TestItem {
                 id: 10,
                 item_type: *b"hvc1",
                 payload: vec![0, 0, 0, 4, 0xFF, 0xFF, 0xFF, 0xFF],
@@ -1041,23 +942,272 @@ fn thumbnail_uses_bitstream_colour_without_nclx() {
 /// `thmb` references to some other item are not thumbnails of the primary.
 #[test]
 fn ignores_thumbnails_of_other_items() {
-    let (hvcc_main, payload_main) = fixture_item("flat_blue_64");
-    let (hvcc_red, payload_red) = fixture_item("flat_red_64");
     let items = [
-        tb::TestItem {
-            id: 1,
-            item_type: *b"hvc1",
-            payload: payload_main,
-            props: vec![(true, hvcc_main), (false, tb::ispe(64, 64))],
-        },
-        tb::TestItem {
-            id: 10,
-            item_type: *b"hvc1",
-            payload: payload_red,
-            props: vec![(true, hvcc_red), (false, tb::ispe(64, 64))],
-        },
+        TestItem::coded(1, "flat_blue_64", vec![(false, tb::ispe(64, 64))]),
+        TestItem::coded(10, "flat_red_64", vec![(false, tb::ispe(64, 64))]),
     ];
     let file = tb::make_heic(&items, 1, &[(*b"thmb", 10, vec![7])]);
     assert!(thumbnails(&file).expect("thumbnails").is_empty());
     assert!(decode_thumbnail(&file, 0).expect("decode").is_none());
+}
+
+/// A committed file written by libheif (see `testdata/make_libheif_fixtures.py`).
+fn libheif_file(name: &str) -> Vec<u8> {
+    let path = format!("{}/testdata/{name}.heic", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(path).expect("read libheif fixture")
+}
+
+/// libheif's own decode of a fixture: `(width, height, pixels)`, holding
+/// every 4th pixel of every 4th row with `channels` samples of
+/// `sample_bytes` bytes each.
+fn libheif_reference(
+    name: &str,
+    channels: usize,
+    sample_bytes: usize,
+) -> (u32, u32, Vec<Vec<u32>>) {
+    let path = format!("{}/testdata/{name}.ref", env!("CARGO_MANIFEST_DIR"));
+    let data = std::fs::read(path).expect("read libheif reference");
+    let width = u32::from(u16::from_be_bytes([data[0], data[1]]));
+    let height = u32::from(u16::from_be_bytes([data[2], data[3]]));
+    let pixels = data[4..]
+        .chunks_exact(channels * sample_bytes)
+        .map(|pixel| {
+            pixel
+                .chunks_exact(sample_bytes)
+                .map(|s| s.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b)))
+                .collect()
+        })
+        .collect();
+    (width, height, pixels)
+}
+
+/// The positions the reference files sample, in their order.
+fn reference_positions(width: u32, height: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..height)
+        .step_by(4)
+        .flat_map(move |y| (0..width).step_by(4).map(move |x| (x, y)))
+}
+
+/// A libheif-muxed grid (64x64 tiles, cropped canvas, irot from EXIF
+/// orientation, a thumbnail) decodes to what libheif decodes, give or take
+/// chroma upsampling.
+#[test]
+fn matches_libheif_on_its_grid_file() {
+    let file = libheif_file("libheif_grid");
+    let (width, height, reference) = libheif_reference("libheif_grid", 3, 1);
+    let image = decode_bytes(&file).expect("decode");
+    assert_eq!((image.width, image.height), (width, height));
+    let mut worst = 0;
+    for ((x, y), expected) in reference_positions(width, height).zip(&reference) {
+        let got = px(&image, x, y);
+        for c in 0..3 {
+            let diff = (i64::from(got[c]) - i64::from(expected[c])).abs();
+            worst = worst.max(diff);
+            assert!(diff <= 3, "({x}, {y}): {got:?} vs libheif {expected:?}");
+        }
+    }
+    eprintln!("worst difference from libheif: {worst}");
+
+    let metadata = read_metadata(&file).expect("metadata");
+    assert_eq!((metadata.width, metadata.height), (width, height));
+    assert_eq!(metadata.bit_depth, 8);
+    assert!(!metadata.has_alpha);
+
+    // The thumbnail is listed and decodes with the same orientation.
+    let listed = thumbnails(&file).expect("thumbnails");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].width.max(listed[0].height), 48);
+    let thumbnail = decode_thumbnail(&file, 0)
+        .expect("decode")
+        .expect("thumbnail");
+    assert_eq!(
+        (thumbnail.width, thumbnail.height),
+        (listed[0].width, listed[0].height)
+    );
+    assert!(thumbnail.width < thumbnail.height, "thumbnail not rotated");
+}
+
+/// A libheif-written 10-bit file with alpha: colour matches libheif at
+/// 16 bits. Its alpha is monochrome (4:0:0), which rust_h265 cannot decode,
+/// so the image comes back without it; the metadata still reports it.
+#[test]
+fn matches_libheif_on_its_ten_bit_file() {
+    let file = libheif_file("libheif_10bit_alpha");
+    let (width, height, reference) = libheif_reference("libheif_10bit_alpha", 4, 2);
+    let image = decode_bytes(&file).expect("decode");
+    assert_eq!((image.width, image.height), (width, height));
+    let Pixels::Rgb16(buf) = &image.pixels else {
+        panic!("expected Rgb16 (monochrome alpha is not decodable)");
+    };
+    for ((x, y), expected) in reference_positions(width, height).zip(&reference) {
+        let i = ((y * width + x) * 3) as usize;
+        for c in 0..3 {
+            let diff = (i64::from(buf[i + c]) - i64::from(expected[c])).abs();
+            assert!(
+                diff <= 3 * 257,
+                "({x}, {y}) channel {c}: {} vs libheif {}",
+                buf[i + c],
+                expected[c]
+            );
+        }
+    }
+
+    let metadata = read_metadata(&file).expect("metadata");
+    assert_eq!(metadata.bit_depth, 10);
+    assert!(metadata.has_alpha);
+}
+
+/// A 10-bit picture with an 8-bit 4:2:0 alpha comes out as Rgba16, alpha
+/// scaled to the full 16-bit range.
+#[test]
+fn decodes_ten_bit_with_alpha_to_rgba16() {
+    let items = [
+        TestItem::coded(1, "flat_mid_64_10bit", vec![(false, nclx_601())]),
+        TestItem::coded(
+            2,
+            "flat_gray_64",
+            vec![(
+                false,
+                tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
+            )],
+        ),
+    ];
+    let file = tb::make_heic(&items, 1, &[(*b"auxl", 2, vec![1])]);
+    let image = decode_bytes(&file).expect("decode");
+    assert_eq!((image.channels(), image.bit_depth()), (4, 16));
+    let Pixels::Rgba16(buf) = &image.pixels else {
+        panic!("expected Rgba16");
+    };
+    for p in buf.as_chunks::<4>().0 {
+        assert!((i32::from(p[0]) - 33516).abs() <= 2, "colour {}", p[0]);
+        assert!((i32::from(p[3]) - 128 * 257).abs() <= 257, "alpha {}", p[3]);
+    }
+    let rgba = image.to_rgba8();
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+    assert!((i16::from(rgba[3]) - 128).abs() <= 1);
+}
+
+/// read_metadata predicts the decoded size for every mix of crop, rotation
+/// and mirror, in any order.
+#[test]
+fn metadata_size_matches_decoded_size_for_all_transforms() {
+    let cases: Vec<Props> = vec![
+        vec![],
+        vec![(true, tb::irot(1))],
+        vec![(true, tb::irot(2))],
+        vec![(true, tb::irot(3))],
+        vec![(true, tb::imir(0))],
+        vec![(true, tb::imir(1))],
+        vec![(true, tb::clap(60, 40))],
+        vec![(true, tb::clap(60, 40)), (true, tb::irot(1))],
+        vec![(true, tb::irot(1)), (true, tb::clap(40, 60))],
+        vec![(true, tb::irot(3)), (true, tb::imir(1))],
+        vec![
+            (true, tb::clap(99, 21)),
+            (true, tb::irot(1)),
+            (true, tb::imir(0)),
+        ],
+    ];
+    for transforms in cases {
+        let description = format!("{} transforms", transforms.len());
+        let file = grid_heic("flat_red_64", "flat_blue_64", 100, 50, transforms);
+        let metadata = read_metadata(&file).expect("metadata");
+        let image = decode_bytes(&file).expect("decode");
+        assert_eq!(
+            (metadata.width, metadata.height),
+            (image.width, image.height),
+            "{description}"
+        );
+    }
+}
+
+/// Corrupted and truncated files (committed fixtures with bytes flipped or
+/// cut off) give errors or images, never panics.
+#[test]
+fn mutated_files_never_panic() {
+    let mut files = vec![
+        libheif_file("libheif_grid"),
+        libheif_file("libheif_10bit_alpha"),
+        grid_heic(
+            "flat_red_64",
+            "flat_blue_64",
+            100,
+            50,
+            vec![(true, tb::irot(1))],
+        ),
+    ];
+    files.push(single_item_heic("flat_red_64_444"));
+    // Below the size that decodes on several threads: a corrupt picture
+    // decoded with threads runs to its end before reporting the error,
+    // which makes hundreds of them slow in a debug build.
+    // `corrupt_threaded_picture_is_an_error` covers that path.
+    let limits = Limits {
+        max_pixels: 1 << 19,
+        max_item_payload_bytes: 1 << 20,
+        ..Limits::default()
+    };
+    let exercise = |data: &[u8]| {
+        let _ = decode_bytes_with(data, &limits);
+        let _ = read_metadata(data);
+        let _ = thumbnails(data);
+        let _ = decode_thumbnail_with(data, 0, &limits);
+    };
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for file in &files {
+        for len in (0..file.len()).step_by(file.len() / 64 + 1) {
+            exercise(&file[..len]);
+        }
+        for _ in 0..200 {
+            let mut mutated = file.clone();
+            for _ in 0..=next() % 4 {
+                let at = (next() % mutated.len() as u64) as usize;
+                mutated[at] ^= (next() % 255 + 1) as u8;
+            }
+            exercise(&mutated);
+        }
+    }
+}
+
+/// A 1024x1024 single picture is large enough to decode on several
+/// threads, and comes out the same as on one.
+#[test]
+fn decodes_large_single_picture_on_threads() {
+    let image = decode_bytes(&libheif_file("libheif_1024")).expect("decode");
+    assert_eq!((image.width, image.height), (1024, 1024));
+    // The pattern: red rises left to right, green top to bottom.
+    assert!(px(&image, 0, 0)[0] < 16, "{:?}", px(&image, 0, 0));
+    assert!(px(&image, 1023, 0)[0] > 240, "{:?}", px(&image, 1023, 0));
+    assert!(px(&image, 0, 1023)[1] > 240, "{:?}", px(&image, 0, 1023));
+
+    let file = libheif_file("libheif_1024");
+    let container = boxes::parse(&file).expect("parse");
+    let id = container.primary_item;
+    let threaded = crate::decode::decode_coded_item(&container, id, &Limits::default(), true)
+        .expect("threaded");
+    let single = crate::decode::decode_coded_item(&container, id, &Limits::default(), false)
+        .expect("single thread");
+    assert!(threaded.y == single.y && threaded.u == single.u && threaded.v == single.v);
+}
+
+/// Slice data errors in a picture decoded on several threads surface after
+/// the decode finishes, and still fail it.
+#[test]
+fn corrupt_threaded_picture_is_an_error() {
+    let mut file = libheif_file("libheif_1024");
+    let container = boxes::parse(&file).expect("parse");
+    let location = &container.locations[&container.primary_item];
+    let (offset, length) = location.extents[0];
+    let start = (location.base_offset + offset) as usize;
+    let end = start + length as usize;
+    // Keep the first NAL's length prefix and slice header; scramble the rest.
+    for byte in &mut file[start + 64..end] {
+        *byte ^= 0x5A;
+    }
+    assert!(decode_bytes(&file).is_err());
 }

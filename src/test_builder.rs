@@ -7,8 +7,8 @@
 //! Deliberately independent of the parser's internals — it writes boxes
 //! straight from the ISO 14496-12 / 23008-12 wire layout, so a shared
 //! misconception between builder and parser is at least a *second* reading
-//! of the spec, and the end-to-end tests double-check against real-file
-//! behaviour (a committed iPhone-style fixture).
+//! of the spec. A file muxed by libheif (`testdata/libheif_*.heic`) checks
+//! both against an independent writer.
 
 /// One item to place in the file.
 pub struct TestItem {
@@ -19,6 +19,44 @@ pub struct TestItem {
     /// Complete property boxes (already serialized), with their essential
     /// flag for `ipma`.
     pub props: Vec<(bool, Vec<u8>)>,
+}
+
+impl TestItem {
+    /// An `hvc1` item holding a committed `testdata/<fixture>.h265`
+    /// codestream: its hvcC (essential) first, then `props`.
+    pub fn coded(id: u32, fixture: &str, props: Vec<(bool, Vec<u8>)>) -> Self {
+        let (hvcc, payload) = fixture_item(fixture);
+        let mut all = vec![(true, hvcc)];
+        all.extend(props);
+        TestItem {
+            id,
+            item_type: *b"hvc1",
+            payload,
+            props: all,
+        }
+    }
+
+    /// A `grid` item of `rows` x `cols` tiles cropped to `out_w` x `out_h`.
+    pub fn grid(
+        id: u32,
+        (rows, cols): (u8, u8),
+        (out_w, out_h): (u16, u16),
+        props: Vec<(bool, Vec<u8>)>,
+    ) -> Self {
+        TestItem {
+            id,
+            item_type: *b"grid",
+            payload: grid_payload(rows, cols, out_w, out_h),
+            props,
+        }
+    }
+}
+
+/// Load a committed Annex B fixture and split it into (hvcC box, payload).
+pub fn fixture_item(name: &str) -> (Vec<u8>, Vec<u8>) {
+    let path = format!("{}/testdata/{name}.h265", env!("CARGO_MANIFEST_DIR"));
+    let annex_b = std::fs::read(path).expect("read fixture");
+    annex_b_to_item(&annex_b)
 }
 
 /// `(reference_type, from_item, to_items)` entries for `iref`.
@@ -92,12 +130,27 @@ pub fn colr_nclx(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -
 
 /// An `hvcC` property box wrapping parameter-set NAL units, one array per
 /// NAL. `nal_length_size` is the byte width of the item payload's length
-/// prefixes (4 in everything Apple writes).
+/// prefixes (4 in everything Apple writes). The profile, chroma format and
+/// bit depths are filled in from the SPS, as a muxer would; a stub SPS that
+/// cannot be read leaves them zero.
 pub fn hvcc(param_sets: &[(u8, &[u8])], nal_length_size: u8) -> Vec<u8> {
+    let fields = param_sets
+        .iter()
+        .find(|(nal_type, _)| *nal_type == 33)
+        .and_then(|(_, sps)| sps_fields(sps));
+    let (profile, chroma_format, depth_luma, depth_chroma) = fields.unwrap_or(([0; 12], 0, 8, 8));
     let mut body = Vec::new();
     body.push(1); // configurationVersion
-    body.extend_from_slice(&[0u8; 20]); // profile/level fields — unused by the parser
-    body.push(0xFC | (nal_length_size - 1)); // reserved bits + lengthSizeMinusOne
+    body.extend_from_slice(&profile); // general profile/tier/level
+    body.extend_from_slice(&[0xF0, 0x00]); // min_spatial_segmentation_idc 0
+    body.push(0xFC); // parallelismType 0
+    body.push(0xFC | chroma_format);
+    body.push(0xF8 | (depth_luma - 8));
+    body.push(0xF8 | (depth_chroma - 8));
+    body.extend_from_slice(&[0, 0]); // avgFrameRate
+                                     // constantFrameRate 0, numTemporalLayers 1, temporalIdNested 1,
+                                     // lengthSizeMinusOne.
+    body.push(0x0C | (nal_length_size - 1));
     body.push(param_sets.len() as u8); // numOfArrays
     for (nal_type, data) in param_sets {
         body.push(nal_type & 0x3F); // array_completeness=0 + NAL_unit_type
@@ -106,6 +159,76 @@ pub fn hvcc(param_sets: &[(u8, &[u8])], nal_length_size: u8) -> Vec<u8> {
         body.extend_from_slice(data);
     }
     plain_box(b"hvcC", &body)
+}
+
+/// `(general profile/tier/level bytes, chroma_format_idc, luma depth,
+/// chroma depth)` from an SPS NAL with a single sub-layer. A small reader
+/// of its own, so the builder stays independent of the code under test.
+fn sps_fields(nal: &[u8]) -> Option<([u8; 12], u8, u8, u8)> {
+    struct Bits {
+        rbsp: Vec<u8>,
+        pos: usize,
+    }
+    impl Bits {
+        fn bit(&mut self) -> Option<u32> {
+            let b = (self.rbsp.get(self.pos / 8)? >> (7 - self.pos % 8)) & 1;
+            self.pos += 1;
+            Some(u32::from(b))
+        }
+        fn ue(&mut self) -> Option<u32> {
+            let mut zeros = 0;
+            while self.bit()? == 0 {
+                zeros += 1;
+                if zeros > 31 {
+                    return None;
+                }
+            }
+            let mut value = 1u32;
+            for _ in 0..zeros {
+                value = (value << 1) | self.bit()?;
+            }
+            Some(value - 1)
+        }
+    }
+
+    let mut rbsp = Vec::new();
+    let mut zeros = 0;
+    for &byte in nal.get(2..)? {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        rbsp.push(byte);
+    }
+    if (rbsp.first()? >> 1) & 0x7 != 0 {
+        return None; // sps_max_sub_layers_minus1 != 0
+    }
+    let profile: [u8; 12] = rbsp.get(1..13)?.try_into().ok()?;
+    let mut b = Bits { rbsp, pos: 13 * 8 };
+    b.ue()?; // sps_seq_parameter_set_id
+    let chroma_format = b.ue()?;
+    if chroma_format == 3 {
+        b.bit()?; // separate_colour_plane_flag
+    }
+    b.ue()?; // pic_width_in_luma_samples
+    b.ue()?; // pic_height_in_luma_samples
+    if b.bit()? == 1 {
+        for _ in 0..4 {
+            b.ue()?; // conformance window offsets
+        }
+    }
+    let depth_luma = b.ue()? + 8;
+    let depth_chroma = b.ue()? + 8;
+    if chroma_format > 3 || depth_luma > 16 || depth_chroma > 16 {
+        return None;
+    }
+    Some((
+        profile,
+        chroma_format as u8,
+        depth_luma as u8,
+        depth_chroma as u8,
+    ))
 }
 
 /// A `grid` item payload (not a box — item payload bytes).

@@ -1,16 +1,18 @@
-//! Minimal HEVC SPS reader: just far enough to reach the VUI colour
-//! signalling (`video_full_range_flag` and the colour description).
+//! Minimal HEVC SPS reader: the picture geometry and bit depths, and far
+//! enough beyond them to reach the VUI colour signalling
+//! (`video_full_range_flag` and the colour description).
 //!
-//! `rust_h265` decodes the picture but does not surface these fields, and a
-//! HEIF file may omit the `colr` nclx box — iPhones do, carrying an ICC
-//! profile instead. The bitstream's own signalling is then the only
-//! statement of sample range and matrix coefficients, and ignoring it
-//! decodes full-range pictures as limited range (crushed shadows, clipped
-//! highlights).
+//! `rust_h265` decodes the picture but does not surface the colour fields
+//! or the chroma bit depth, and a HEIF file may omit the `colr` nclx box —
+//! iPhones do, carrying an ICC profile instead. The bitstream's own
+//! signalling is then the only statement of sample range and matrix
+//! coefficients, and ignoring it decodes full-range pictures as limited
+//! range (crushed shadows, clipped highlights). The geometry lets metadata
+//! be read without decoding when a container omits `ispe`.
 //!
 //! Everything here is best-effort: a truncated, malformed or unusual SPS
-//! yields `None` and the caller keeps its defaults. Nothing in this module
-//! can fail a decode, and every read is bounds-checked.
+//! yields `None` (or no colour) and the caller keeps its defaults. Nothing
+//! in this module can fail a decode, and every read is bounds-checked.
 
 /// NAL unit type of a sequence parameter set (ITU-T H.265 Table 7-1).
 const NAL_SPS: u8 = 33;
@@ -26,15 +28,30 @@ pub struct VuiColour {
     pub description: Option<(u8, u8, u8)>,
 }
 
+/// The fields of a sequence parameter set this crate uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sps {
+    /// 0 = monochrome, 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4.
+    pub chroma_format_idc: u32,
+    /// Picture width after the conformance window crop.
+    pub width: u32,
+    /// Picture height after the conformance window crop.
+    pub height: u32,
+    pub bit_depth_luma: u8,
+    pub bit_depth_chroma: u8,
+    /// The VUI colour signalling, when the SPS carries it.
+    pub colour: Option<VuiColour>,
+}
+
 /// Whether `nal` (header included, no start code) is a base-layer SPS.
 pub fn is_sps(nal: &[u8]) -> bool {
     // forbidden_zero_bit (1) | nal_unit_type (6) | nuh_layer_id (6) | tid (3)
     nal.len() > 2 && (nal[0] >> 1) & 0x3F == NAL_SPS && (nal[0] & 0x01) == 0 && (nal[1] >> 3) == 0
 }
 
-/// Read the VUI colour signalling from an SPS NAL unit. `None` when the
-/// SPS carries no `video_signal_type` (or cannot be parsed that far).
-pub fn vui_colour(sps_nal: &[u8]) -> Option<VuiColour> {
+/// Parse an SPS NAL unit (header included, no start code). `None` when it
+/// is not a base-layer SPS or cannot be read as far as the bit depths.
+pub fn parse(sps_nal: &[u8]) -> Option<Sps> {
     if !is_sps(sps_nal) {
         return None;
     }
@@ -53,19 +70,42 @@ pub fn vui_colour(sps_nal: &[u8]) -> Option<VuiColour> {
     if chroma_format_idc > 3 {
         return None;
     }
-    if chroma_format_idc == 3 {
-        b.skip(1)?; // separate_colour_plane_flag
-    }
-    b.ue()?; // pic_width_in_luma_samples
-    b.ue()?; // pic_height_in_luma_samples
+    let separate_colour_plane = chroma_format_idc == 3 && b.flag()?;
+    let coded_width = b.ue()?;
+    let coded_height = b.ue()?;
+    // Conformance window offsets count chroma samples (Table 6-1).
+    let (sub_width, sub_height) = match (chroma_format_idc, separate_colour_plane) {
+        (1, _) => (2, 2),
+        (2, _) => (2, 1),
+        _ => (1, 1),
+    };
+    let (mut width, mut height) = (coded_width, coded_height);
     if b.flag()? {
-        // conformance_window_flag: four offsets.
-        for _ in 0..4 {
-            b.ue()?;
-        }
+        // conformance_window_flag
+        let [left, right, top, bottom] = [b.ue()?, b.ue()?, b.ue()?, b.ue()?];
+        let crop_x = left.checked_add(right)?.checked_mul(sub_width)?;
+        let crop_y = top.checked_add(bottom)?.checked_mul(sub_height)?;
+        width = width.checked_sub(crop_x)?;
+        height = height.checked_sub(crop_y)?;
     }
-    b.ue()?; // bit_depth_luma_minus8
-    b.ue()?; // bit_depth_chroma_minus8
+    let bit_depth_luma = b.ue()?.checked_add(8)?;
+    let bit_depth_chroma = b.ue()?.checked_add(8)?;
+    if width == 0 || height == 0 || bit_depth_luma > 16 || bit_depth_chroma > 16 {
+        return None;
+    }
+    Some(Sps {
+        chroma_format_idc,
+        width,
+        height,
+        bit_depth_luma: bit_depth_luma as u8,
+        bit_depth_chroma: bit_depth_chroma as u8,
+        colour: read_vui_colour(&mut b, max_sub_layers_minus1),
+    })
+}
+
+/// Continue an SPS read from just after the bit depths to the VUI's
+/// `video_signal_type` fields.
+fn read_vui_colour(b: &mut Bits, max_sub_layers_minus1: u32) -> Option<VuiColour> {
     let log2_max_poc_lsb = b.ue()?.checked_add(4)?;
     if log2_max_poc_lsb > 16 {
         return None;
@@ -89,7 +129,7 @@ pub fn vui_colour(sps_nal: &[u8]) -> Option<VuiColour> {
     }
     if b.flag()? && b.flag()? {
         // scaling_list_enabled_flag && sps_scaling_list_data_present_flag
-        skip_scaling_list_data(&mut b)?;
+        skip_scaling_list_data(b)?;
     }
     b.skip(2)?; // amp_enabled_flag, sample_adaptive_offset_enabled_flag
     if b.flag()? {
@@ -99,7 +139,7 @@ pub fn vui_colour(sps_nal: &[u8]) -> Option<VuiColour> {
         b.ue()?; // log2_diff_max_min_pcm_luma_coding_block_size
         b.skip(1)?; // pcm_loop_filter_disabled_flag
     }
-    skip_short_term_ref_pic_sets(&mut b)?;
+    skip_short_term_ref_pic_sets(b)?;
     if b.flag()? {
         // long_term_ref_pics_present_flag
         let count = b.ue()?;

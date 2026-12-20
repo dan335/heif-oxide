@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Files that declare no colour information, and nclx or VUI matrices that
+  are unspecified or unsupported, now decode with the BT.601 matrix rather
+  than BT.709, as libheif does. `Nclx::default()` reports matrix 6. Pixel
+  output changes for such files.
+- Single pictures of a megapixel or more (non-grid files) decode on
+  several threads: rust_h265 splits the picture's CTB rows when the stream
+  uses wavefront parallel processing (x265's default). A 12 MP single
+  picture decodes about twice as fast. Small pictures such as thumbnails
+  stay on one thread. A corrupt picture decoded this way is decoded to its
+  end before the error is returned.
+- An item without `ispe` (which the spec requires, but some writers omit)
+  takes its size from the HEVC SPS. `read_metadata` now accepts such files,
+  and the pixel limit applies to them before decoding (`ImageTooLarge`
+  rather than a `Codec` error from the decoder). This includes grid tiles.
+
+### Fixed
+
+- Matrix coefficients 0 (identity, used by lossless 4:4:4 encodes) decodes
+  as GBR instead of as BT.709 YCbCr.
+- Chroma coded at a different bit depth from luma is scaled by its own
+  depth.
+- `read_metadata` reports the bit depth from the SPS rather than the
+  `hvcC` record, and rejects items with more than four transforms, as
+  decoding does.
+
 ## 0.2.1 — 2026-12-20
 
 ### Added

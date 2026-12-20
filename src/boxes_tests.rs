@@ -245,3 +245,198 @@ fn reads_idat_payloads() {
     let container = parse(&file).expect("parse");
     assert_eq!(container.item_payload(1).unwrap(), vec![7, 7, 7]);
 }
+
+/// `ftyp` + `meta` holding `meta_children`, with `before_meta` placed
+/// between them (somewhere for absolute-offset payloads to live).
+fn heif_file(before_meta: &[u8], meta_children: &[Vec<u8>]) -> Vec<u8> {
+    let mut ftyp_body = b"heic".to_vec();
+    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+    let mut file = tb::plain_box(b"ftyp", &ftyp_body);
+    file.extend_from_slice(before_meta);
+    let meta_body: Vec<u8> = meta_children.concat();
+    file.extend_from_slice(&tb::full_box(b"meta", 0, 0, &meta_body));
+    file
+}
+
+fn pitm16(id: u16) -> Vec<u8> {
+    tb::full_box(b"pitm", 0, 0, &id.to_be_bytes())
+}
+
+/// iinf with one version-2 infe per `(id, type, protection_index)`.
+fn iinf(items: &[(u16, &[u8; 4], u16)]) -> Vec<u8> {
+    let mut body = (items.len() as u16).to_be_bytes().to_vec();
+    for (id, item_type, protection) in items {
+        let mut infe = id.to_be_bytes().to_vec();
+        infe.extend_from_slice(&protection.to_be_bytes());
+        infe.extend_from_slice(*item_type);
+        infe.push(0);
+        body.extend_from_slice(&tb::full_box(b"infe", 2, 0, &infe));
+    }
+    tb::full_box(b"iinf", 0, 0, &body)
+}
+
+/// iloc version 1 with 8-byte offsets and lengths, a 4-byte base offset and
+/// a 4-byte extent index: the widest field layout, and several extents.
+#[test]
+fn reads_multi_extent_iloc_v1_with_wide_fields() {
+    let free = tb::plain_box(b"free", b"..ABCDEFGH..");
+    let free_payload_start = 8 + 4 + 4 + 8; // ftyp (8 + brand + minor) + free header
+    let mut iloc = vec![0x88, 0x44]; // offset 8, length 8 | base 4, index 4
+    iloc.extend_from_slice(&1u16.to_be_bytes()); // item_count
+    iloc.extend_from_slice(&1u16.to_be_bytes()); // item_id
+    iloc.extend_from_slice(&0u16.to_be_bytes()); // construction_method 0
+    iloc.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index
+    iloc.extend_from_slice(&(free_payload_start as u32).to_be_bytes()); // base_offset
+    iloc.extend_from_slice(&2u16.to_be_bytes()); // extent_count
+    for (offset, length) in [(6u64, 4u64), (2, 3)] {
+        iloc.extend_from_slice(&0u32.to_be_bytes()); // extent_index
+        iloc.extend_from_slice(&offset.to_be_bytes());
+        iloc.extend_from_slice(&length.to_be_bytes());
+    }
+    let file = heif_file(
+        &free,
+        &[
+            pitm16(1),
+            iinf(&[(1, b"hvc1", 0)]),
+            tb::full_box(b"iloc", 1, 0, &iloc),
+        ],
+    );
+    let container = parse(&file).expect("parse");
+    assert_eq!(container.item_payload(1).unwrap(), b"EFGHABC");
+}
+
+/// The 32-bit-id versions: pitm v1, infe v3, iloc v2, ipma v1 with 15-bit
+/// property indices, iref v1.
+#[test]
+fn reads_32_bit_item_ids_and_wide_property_indices() {
+    const ID: u32 = 70_000;
+    const OTHER: u32 = 70_001;
+    let pitm = tb::full_box(b"pitm", 1, 0, &ID.to_be_bytes());
+    let mut iinf_body = 2u32.to_be_bytes().to_vec();
+    for id in [ID, OTHER] {
+        let mut infe = id.to_be_bytes().to_vec();
+        infe.extend_from_slice(&0u16.to_be_bytes());
+        infe.extend_from_slice(b"hvc1");
+        infe.push(0);
+        iinf_body.extend_from_slice(&tb::full_box(b"infe", 3, 0, &infe));
+    }
+    let iinf = tb::full_box(b"iinf", 1, 0, &iinf_body);
+    let mut iloc = vec![0x44, 0x00];
+    iloc.extend_from_slice(&1u32.to_be_bytes()); // item_count
+    iloc.extend_from_slice(&ID.to_be_bytes());
+    iloc.extend_from_slice(&1u16.to_be_bytes()); // construction_method 1 (idat)
+    iloc.extend_from_slice(&0u16.to_be_bytes());
+    iloc.extend_from_slice(&1u16.to_be_bytes());
+    iloc.extend_from_slice(&1u32.to_be_bytes());
+    iloc.extend_from_slice(&2u32.to_be_bytes());
+    let iloc = tb::full_box(b"iloc", 2, 0, &iloc);
+    let idat = tb::plain_box(b"idat", &[0, 0xAB, 0xCD, 0]);
+    // 200 filler properties, so the ispe sits past the 7-bit index range.
+    let mut ipco = Vec::new();
+    for _ in 0..200 {
+        ipco.extend_from_slice(&tb::plain_box(b"fill", &[]));
+    }
+    ipco.extend_from_slice(&tb::ispe(320, 240));
+    let mut ipma = 1u32.to_be_bytes().to_vec();
+    ipma.extend_from_slice(&ID.to_be_bytes());
+    ipma.push(1);
+    ipma.extend_from_slice(&(0x8000u16 | 201).to_be_bytes()); // essential, index 201
+    let iprp = [
+        tb::plain_box(b"ipco", &ipco),
+        tb::full_box(b"ipma", 1, 1, &ipma),
+    ]
+    .concat();
+    let mut iref_entry = OTHER.to_be_bytes().to_vec();
+    iref_entry.extend_from_slice(&1u16.to_be_bytes());
+    iref_entry.extend_from_slice(&ID.to_be_bytes());
+    let iref = tb::full_box(b"iref", 1, 0, &tb::plain_box(b"thmb", &iref_entry));
+    let file = heif_file(
+        &[],
+        &[pitm, iinf, iloc, idat, tb::plain_box(b"iprp", &iprp), iref],
+    );
+
+    let container = parse(&file).expect("parse");
+    assert_eq!(container.primary_item, ID);
+    assert_eq!(container.item(OTHER).unwrap().item_type, *b"hvc1");
+    assert_eq!(container.item_payload(ID).unwrap(), vec![0xAB, 0xCD]);
+    let props: Vec<_> = container.item_properties(ID).collect();
+    assert_eq!(props.len(), 1);
+    assert!(props[0].0, "essential bit");
+    assert_eq!(container.ispe(ID), Some((320, 240)));
+    assert_eq!(container.referenced_items(OTHER, b"thmb"), vec![ID]);
+}
+
+/// A 64-bit `largesize` box and a final size-0 box ("to the end of the
+/// file") are walked like any other.
+#[test]
+fn walks_largesize_and_to_end_boxes() {
+    let mut large = 1u32.to_be_bytes().to_vec();
+    large.extend_from_slice(b"free");
+    large.extend_from_slice(&(16u64 + 3).to_be_bytes());
+    large.extend_from_slice(b"xyz");
+    let mut file = heif_file(&large, &[pitm16(1), iinf(&[(1, b"hvc1", 0)])]);
+    file.extend_from_slice(&0u32.to_be_bytes());
+    file.extend_from_slice(b"mdat");
+    file.extend_from_slice(&[1, 2, 3, 4, 5]);
+    let container = parse(&file).expect("parse");
+    assert_eq!(container.primary_item, 1);
+}
+
+/// Structural errors name what is missing or unsupported.
+#[test]
+fn reports_missing_and_unsupported_structure() {
+    // No pitm.
+    let file = heif_file(&[], &[iinf(&[(1, b"hvc1", 0)])]);
+    assert!(matches!(parse(&file), Err(HeifError::MissingBox("pitm"))));
+
+    // No meta at all; with a moov it is an image sequence.
+    let mut ftyp_body = b"heic".to_vec();
+    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+    let ftyp = tb::plain_box(b"ftyp", &ftyp_body);
+    assert!(matches!(parse(&ftyp), Err(HeifError::MissingBox("meta"))));
+    let mut sequence = ftyp.clone();
+    sequence.extend_from_slice(&tb::plain_box(b"moov", &[]));
+    match parse(&sequence) {
+        Err(HeifError::Unsupported(message)) => assert!(message.contains("sequences"), "{message}"),
+        other => panic!("expected Unsupported, got {:?}", other.err()),
+    }
+}
+
+/// Payloads that are protected, stored in another file, or built from other
+/// items are refused when read.
+#[test]
+fn refuses_unsupported_payload_storage() {
+    // (item id, protection index, construction method, data reference)
+    let cases: [(u16, u16, u16, u16, &str); 3] = [
+        (1, 1, 0, 0, "protected"),
+        (2, 0, 0, 1, "external file"),
+        (3, 0, 2, 0, "construction_method 2"),
+    ];
+    let mut iloc = vec![0x44, 0x00];
+    iloc.extend_from_slice(&(cases.len() as u16).to_be_bytes());
+    for (id, _, method, dref, _) in cases {
+        iloc.extend_from_slice(&id.to_be_bytes());
+        iloc.extend_from_slice(&method.to_be_bytes());
+        iloc.extend_from_slice(&dref.to_be_bytes());
+        iloc.extend_from_slice(&1u16.to_be_bytes());
+        iloc.extend_from_slice(&0u32.to_be_bytes());
+        iloc.extend_from_slice(&1u32.to_be_bytes());
+    }
+    let items: Vec<(u16, &[u8; 4], u16)> = cases
+        .iter()
+        .map(|&(id, protection, ..)| (id, b"hvc1", protection))
+        .collect();
+    let file = heif_file(
+        &[],
+        &[pitm16(1), iinf(&items), tb::full_box(b"iloc", 1, 0, &iloc)],
+    );
+    let container = parse(&file).expect("parse");
+    for (id, _, _, _, expected) in cases {
+        match container.item_payload(u32::from(id)) {
+            Err(HeifError::Unsupported(message)) => {
+                assert!(message.contains(expected), "item {id}: {message}")
+            }
+            other => panic!("item {id}: expected Unsupported, got {other:?}"),
+        }
+    }
+}
