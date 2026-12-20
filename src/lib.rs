@@ -35,8 +35,9 @@
 //! the HEVC bitstream, not just what the container declares), grid tile
 //! count, assembled payload size and per-picture decoder memory.
 //! [`decode_bytes`] and [`decode_file`] use [`Limits::default`]; a server
-//! taking uploads can tighten them with [`decode_bytes_with`]. Exceeding a
-//! limit is an ordinary `Err`.
+//! taking uploads can tighten them with [`decode_bytes_with`] (and
+//! [`decode_thumbnail_with`] for thumbnails). Exceeding a limit is an
+//! ordinary `Err`.
 //!
 //! ## Limitations
 //!

@@ -10,11 +10,12 @@
   own crop, orientation, colour and alpha applied), or returns `Ok(None)`
   so the caller can fall back to a full decode. `decode_thumbnail_with`
   takes `Limits`; `thumbnails(data)` lists them without decoding. On a
-  24 MP iPhone photo the 312×416 thumbnail decodes in about 7 ms.
+  24 MP iPhone photo the 312×416 thumbnail decodes in about 7 ms. (#15)
 - 4:4:4 decoding. The colour pipeline, grid canvas and tile blit follow the
   stream's chroma format, so 4:4:4 pictures and grids of 4:4:4 tiles decode
   with one chroma sample per pixel. 4:2:2 is still rejected with a clear
-  error, and a grid that mixes chroma formats is invalid.
+  error, and a grid that mixes chroma formats is invalid. (#14, thanks
+  @JensWalter)
 
 ## 0.2.0 — 2026-11-20
 
