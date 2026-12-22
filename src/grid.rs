@@ -143,14 +143,7 @@ pub fn decode_grid(
             "grid canvas {canvas_w}x{canvas_h} smaller than declared output {out_w}x{out_h}"
         )));
     }
-    let mut canvas = YuvImage::black(
-        canvas_w,
-        canvas_h,
-        decoded[0].bit_depth,
-        decoded[0].chroma_bit_depth,
-        decoded[0].chroma_shift_w,
-        decoded[0].chroma_shift_h,
-    );
+    let mut canvas = YuvImage::black_like(canvas_w, canvas_h, &decoded[0]);
     for (i, tile) in decoded.iter().enumerate() {
         canvas.blit(tile, (i % cols) * tile_w, (i / cols) * tile_h)?;
     }

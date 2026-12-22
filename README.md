@@ -4,7 +4,7 @@ Pure-Rust HEIF/HEIC still-image decoder. No C dependencies, no `unsafe` in
 this crate, MIT OR Apache-2.0. Requires Rust 1.88 or newer.
 
 Parses the HEIF container (ISO/IEC 23008-12) and decodes the HEVC payload
-with [`rust_h265`](https://crates.io/crates/rust_h265) 0.4 — a pure-Rust
+with [`rust_h265`](https://crates.io/crates/rust_h265) 0.5 — a pure-Rust
 HEVC decoder (its only `unsafe` is one documented module that supports its
 multithreaded decoding). To our knowledge this is the first
 permissively-licensed way to open iPhone photos in Rust without linking
@@ -93,13 +93,13 @@ non-exhaustive, so downstream matches need a wildcard arm.
 | Single-picture `hvc1` items | ✅ rows decoded in parallel (wavefront) when the stream allows it |
 | Grid-tiled images (every iPhone photo) | ✅ tiles decoded in parallel |
 | 8-bit and 10-bit HEVC (Main / Main 10) | ✅ 10-bit → 16-bit output |
-| 4:2:0 and 4:4:4 chroma | ✅ 4:4:4 decodes with full-resolution chroma (some edited iPhone photos use it); 4:2:2 is rejected |
+| 4:2:0, 4:4:4 and monochrome (4:0:0) | ✅ 4:4:4 decodes with full-resolution chroma (some edited iPhone photos use it); monochrome decodes to grey RGB; 4:2:2 is rejected |
 | Orientation (`irot` / `imir` / `clap`) | ✅ applied in `ipma` order |
 | BT.601 / BT.709 / BT.2020 and identity (GBR) matrices, full & limited range | ✅ unspecified matrices decode as BT.601, like libheif |
 | Colour signalling from `colr` nclx, else the HEVC bitstream (SPS VUI) | ✅ iPhone photos carry only the latter |
 | Display P3 → sRGB conversion (iPhone default) | ✅ linear-light 3×3 |
 | Embedded thumbnails (`thmb`) | ✅ `decode_thumbnail`, with the thumbnail's own orientation and colour |
-| Alpha auxiliary images | ⚠️ only when 4:2:0- or 4:4:4-coded (monochrome alpha needs a 4:0:0 decoder) |
+| Alpha auxiliary images | ✅ monochrome (what libheif writes), 4:2:0 or 4:4:4, at any bit depth |
 | `idat`-stored payloads, multi-extent items | ✅ |
 | `wasm32` targets | ✅ builds; decodes on a single thread there |
 | Malformed input | errors, never panics (every parse is bounds-checked) |
@@ -124,10 +124,10 @@ Output is always display-ready sRGB.
 ## Status
 
 On the [Nokia HEIF conformance suite](https://github.com/nokiatech/heif_conformance),
-46 of 63 files decode; the rest are rejected cleanly for the unsupported
+47 of 63 files decode; the rest are rejected cleanly for the unsupported
 features listed above. Tested against real iPhone photos.
 
-The HEVC decoder is pure Rust. Its own benchmarks put `rust_h265` 0.4 at
+The HEVC decoder is pure Rust. Its own benchmarks put `rust_h265` 0.5 at
 roughly 1.5× slower than single-threaded FFmpeg on 8-bit video, and faster
 on 10-bit. With grid tiles spread across cores, a 24-megapixel iPhone photo
 decodes in about 0.35 s on a 20-thread desktop; expect proportionally longer

@@ -14,6 +14,7 @@ fn flat(width: usize, height: usize, bit_depth: u8, y: u16, u: u16, v: u16) -> Y
         chroma_bit_depth: bit_depth,
         chroma_shift_w: 1,
         chroma_shift_h: 1,
+        monochrome: false,
         y: vec![y; width * height],
         u: vec![u; cw * ch],
         v: vec![v; cw * ch],
@@ -29,9 +30,26 @@ fn flat_444(width: usize, height: usize, bit_depth: u8, y: u16, u: u16, v: u16) 
         chroma_bit_depth: bit_depth,
         chroma_shift_w: 0,
         chroma_shift_h: 0,
+        monochrome: false,
         y: vec![y; width * height],
         u: vec![u; width * height],
         v: vec![v; width * height],
+    }
+}
+
+/// Flat monochrome (4:0:0) image helper: luma only.
+fn flat_mono(width: usize, height: usize, bit_depth: u8, y: u16) -> YuvImage {
+    YuvImage {
+        width,
+        height,
+        bit_depth,
+        chroma_bit_depth: bit_depth,
+        chroma_shift_w: 0,
+        chroma_shift_h: 0,
+        monochrome: true,
+        y: vec![y; width * height],
+        u: Vec::new(),
+        v: Vec::new(),
     }
 }
 
@@ -158,8 +176,8 @@ fn p3_primaries_shift_colors() {
 /// Grid blitting places tiles at the right plane offsets, chroma included.
 #[test]
 fn blit_places_tiles() {
-    let mut canvas = YuvImage::black(4, 2, 8, 8, 1, 1);
     let left = flat(2, 2, 8, 10, 20, 30);
+    let mut canvas = YuvImage::black_like(4, 2, &left);
     let right = flat(2, 2, 8, 40, 50, 60);
     canvas.blit(&left, 0, 0).unwrap();
     canvas.blit(&right, 2, 0).unwrap();
@@ -171,8 +189,8 @@ fn blit_places_tiles() {
 /// Odd blit offsets (which would shear the chroma grid) are rejected.
 #[test]
 fn blit_rejects_odd_offsets() {
-    let mut canvas = YuvImage::black(4, 4, 8, 8, 1, 1);
     let tile = flat(2, 2, 8, 0, 0, 0);
+    let mut canvas = YuvImage::black_like(4, 4, &tile);
     assert!(canvas.blit(&tile, 1, 0).is_err());
     assert!(canvas.blit(&tile, 0, 1).is_err());
 }
@@ -180,21 +198,83 @@ fn blit_rejects_odd_offsets() {
 /// 4:4:4 tiles carry one chroma sample per pixel, so any offset aligns.
 #[test]
 fn blit_places_444_tiles_at_odd_offsets() {
-    let mut canvas = YuvImage::black(2, 1, 8, 8, 0, 0);
-    canvas.blit(&flat_444(1, 1, 8, 10, 20, 30), 0, 0).unwrap();
+    let left = flat_444(1, 1, 8, 10, 20, 30);
+    let mut canvas = YuvImage::black_like(2, 1, &left);
+    canvas.blit(&left, 0, 0).unwrap();
     canvas.blit(&flat_444(1, 1, 8, 40, 50, 60), 1, 0).unwrap();
     assert_eq!(canvas.y, vec![10, 40]);
     assert_eq!(canvas.u, vec![20, 50]);
     assert_eq!(canvas.v, vec![30, 60]);
 }
 
-/// A 4:4:4 tile in a 4:2:0 canvas (or the other way round) is rejected.
+/// A tile in a canvas of another chroma format (4:2:0, 4:4:4 or
+/// monochrome) is rejected.
 #[test]
 fn blit_rejects_mixed_chroma_formats() {
-    let mut canvas = YuvImage::black(4, 4, 8, 8, 1, 1);
-    assert!(canvas.blit(&flat_444(2, 2, 8, 0, 0, 0), 0, 0).is_err());
-    let mut canvas = YuvImage::black(4, 4, 8, 8, 0, 0);
-    assert!(canvas.blit(&flat(2, 2, 8, 0, 0, 0), 0, 0).is_err());
+    let tiles = [
+        flat(2, 2, 8, 0, 0, 0),
+        flat_444(2, 2, 8, 0, 0, 0),
+        flat_mono(2, 2, 8, 0),
+    ];
+    for (i, like) in tiles.iter().enumerate() {
+        let mut canvas = YuvImage::black_like(4, 4, like);
+        for (j, tile) in tiles.iter().enumerate() {
+            assert_eq!(canvas.blit(tile, 0, 0).is_ok(), i == j, "{j} into {i}");
+        }
+    }
+}
+
+/// Monochrome tiles assemble on a canvas with no chroma planes, at any
+/// offset.
+#[test]
+fn blit_places_monochrome_tiles() {
+    let left = flat_mono(1, 2, 8, 10);
+    let mut canvas = YuvImage::black_like(2, 2, &left);
+    assert!(canvas.u.is_empty() && canvas.v.is_empty());
+    canvas.blit(&left, 0, 0).unwrap();
+    canvas.blit(&flat_mono(1, 2, 8, 40), 1, 0).unwrap();
+    assert_eq!(canvas.y, vec![10, 40, 10, 40]);
+    assert!(canvas.u.is_empty() && canvas.v.is_empty());
+}
+
+/// A monochrome picture is grey, with the same range expansion as luma in
+/// a colour picture. The matrix and primaries change nothing.
+#[test]
+fn monochrome_is_gray() {
+    for (matrix, primaries) in [(6, 1), (1, 1), (0, 1), (6, 12), (9, 9)] {
+        let nclx = |full_range| Nclx {
+            primaries,
+            matrix,
+            full_range,
+            ..Nclx::default()
+        };
+        let img = flat_mono(3, 2, 8, 128);
+        assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &nclx(false))), [130; 3], 0);
+        assert_flat_rgb(&as_rgb8(yuv_to_rgb(&img, &nclx(true))), [128; 3], 0);
+        // Outside the limited range: clamped to black and white.
+        let black = flat_mono(1, 1, 8, 4);
+        assert_eq!(as_rgb8(yuv_to_rgb(&black, &nclx(false))), [0; 3]);
+        let white = flat_mono(1, 1, 8, 250);
+        assert_eq!(as_rgb8(yuv_to_rgb(&white, &nclx(false))), [255; 3]);
+    }
+}
+
+/// 10-bit monochrome gives 16-bit grey: limited-range Y=512 is
+/// (512-64)/876 → 33516, full-range Y=1023 is white.
+#[test]
+fn ten_bit_monochrome_outputs_rgb16() {
+    let rgb16 = |y, full_range| {
+        let nclx = Nclx {
+            full_range,
+            ..Nclx::default()
+        };
+        match yuv_to_rgb(&flat_mono(2, 2, 10, y), &nclx) {
+            RgbBuffer::Rgb16(v) => v,
+            RgbBuffer::Rgb8(_) => panic!("expected 16-bit output"),
+        }
+    };
+    assert_eq!(rgb16(512, false), [33516; 12]);
+    assert_eq!(rgb16(1023, true), [65535; 12]);
 }
 
 /// 4:4:4 chroma is read per pixel: a red pixel next to a gray one keeps
@@ -311,7 +391,9 @@ fn chroma_bit_depth_differs_from_luma() {
 /// A grid canvas starts with neutral chroma at the chroma bit depth.
 #[test]
 fn black_canvas_uses_chroma_bit_depth() {
-    let canvas = YuvImage::black(2, 2, 8, 10, 1, 1);
+    let mut tile = flat(2, 2, 8, 0, 0, 0);
+    tile.chroma_bit_depth = 10;
+    let canvas = YuvImage::black_like(2, 2, &tile);
     assert_eq!(canvas.u, vec![512]);
     assert_eq!(canvas.v, vec![512]);
 }

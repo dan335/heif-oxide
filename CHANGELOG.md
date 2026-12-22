@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Monochrome (4:0:0) HEVC decodes, now that `rust_h265` does:
+  - Monochrome alpha, which is how libheif and most other writers store
+    alpha. Files whose alpha was skipped before now decode as `Rgba8` /
+    `Rgba16` instead of `Rgb8` / `Rgb16`.
+  - Monochrome pictures and grids of them, as grey RGB (R = G = B), with
+    the usual full/limited range handling.
+
+### Changed
+
+- `rust_h265` updated from 0.4.1 to 0.5.0. It rejects some damaged
+  streams that 0.4 decoded with wrong state, as FFmpeg does.
+
 ## 0.3.0 — 2026-12-20
 
 No API changes: upgrading means changing `heif-oxide = "0.2"` to `"0.3"`.
