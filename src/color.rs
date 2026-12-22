@@ -1,8 +1,8 @@
 //! Colour: choosing an item's colour description, and converting planar
 //! YCbCr to interleaved display-ready RGB.
 //!
-//! Decoded HEVC frames arrive as planar YCbCr, 4:2:0 or 4:4:4, 8 to 12 bits.
-//! This module holds them in a uniform u16-plane representation (so grid
+//! Decoded HEVC frames arrive as planar YCbCr (4:2:0 or 4:4:4) or as a
+//! single luma plane (monochrome, 4:0:0), 8 to 12 bits. This module holds them in a uniform u16-plane representation (so grid
 //! tiles can be blitted into one canvas regardless of storage width), then
 //! converts to interleaved RGB using the `colr`/nclx colour description (or,
 //! when the container has none, the equivalent fields from the HEVC SPS
@@ -20,6 +20,7 @@
 //!
 //! 4:2:0 chroma is upsampled bilinearly assuming HEVC's default siting
 //! (co-sited with luma horizontally on the left, centred vertically).
+//! Monochrome pictures become grey: R = G = B = luma.
 
 use rust_h265::Frame;
 
@@ -145,8 +146,9 @@ fn bitstream_nclx(container: &Container<'_>, item_id: u32) -> Nclx {
     nclx
 }
 
-/// Planar YCbCr image, 4:2:0 or 4:4:4, with u16 sample storage (holds 8-bit
-/// values unscaled; the bit depths say how many bits are meaningful).
+/// Planar YCbCr image, 4:2:0, 4:4:4 or monochrome, with u16 sample storage
+/// (holds 8-bit values unscaled; the bit depths say how many bits are
+/// meaningful).
 pub struct YuvImage {
     pub width: usize,
     pub height: usize,
@@ -159,56 +161,78 @@ pub struct YuvImage {
     /// dimension (both in 4:2:0), 0 for full resolution (both in 4:4:4).
     pub chroma_shift_w: u32,
     pub chroma_shift_h: u32,
+    /// A 4:0:0 picture: luma only. The chroma planes are empty and the
+    /// chroma shifts and bit depth mean nothing.
+    pub monochrome: bool,
     /// Luma plane, `width * height`.
     pub y: Vec<u16>,
-    /// Chroma planes, `chroma_width() * chroma_height()`.
+    /// Chroma planes, `chroma_width() * chroma_height()`; empty when
+    /// monochrome.
     pub u: Vec<u16>,
     pub v: Vec<u16>,
 }
 
-/// Chroma shifts for the formats rust_h265 decodes (spec table 6-1):
-/// 4:2:0 halves both chroma dimensions, 4:4:4 keeps them at full size.
-fn chroma_shifts(chroma_format_idc: u32) -> Result<(u32, u32), HeifError> {
+/// The chroma layout of the formats rust_h265 decodes (spec table 6-1), as
+/// `(monochrome, chroma_shift_w, chroma_shift_h)`: 4:2:0 halves both chroma
+/// dimensions, 4:4:4 keeps them at full size, 4:0:0 has no chroma at all.
+fn chroma_layout(chroma_format_idc: u32) -> Result<(bool, u32, u32), HeifError> {
     match chroma_format_idc {
-        1 => Ok((1, 1)),
-        3 => Ok((0, 0)),
+        0 => Ok((true, 0, 0)),
+        1 => Ok((false, 1, 1)),
+        3 => Ok((false, 0, 0)),
         other => Err(HeifError::Unsupported(format!(
-            "HEVC chroma_format_idc {other} (only 4:2:0 and 4:4:4 are supported)"
+            "HEVC chroma_format_idc {other} (only 4:0:0, 4:2:0 and 4:4:4 are supported)"
         ))),
     }
 }
 
+/// Samples in one chroma plane of a `width` x `height` picture.
+fn chroma_plane_size(
+    width: usize,
+    height: usize,
+    (monochrome, chroma_shift_w, chroma_shift_h): (bool, u32, u32),
+) -> (usize, usize) {
+    if monochrome {
+        (0, 0)
+    } else {
+        (
+            width.div_ceil(1 << chroma_shift_w),
+            height.div_ceil(1 << chroma_shift_h),
+        )
+    }
+}
+
 impl YuvImage {
+    fn chroma_layout(&self) -> (bool, u32, u32) {
+        (self.monochrome, self.chroma_shift_w, self.chroma_shift_h)
+    }
+
+    /// Width of each chroma plane (0 when monochrome).
     pub fn chroma_width(&self) -> usize {
-        self.width.div_ceil(1 << self.chroma_shift_w)
+        chroma_plane_size(self.width, self.height, self.chroma_layout()).0
     }
 
+    /// Height of each chroma plane (0 when monochrome).
     pub fn chroma_height(&self) -> usize {
-        self.height.div_ceil(1 << self.chroma_shift_h)
+        chroma_plane_size(self.width, self.height, self.chroma_layout()).1
     }
 
-    /// An all-black canvas, used as the target for grid assembly. Its chroma
-    /// geometry matches the tiles that are blitted in.
-    pub fn black(
-        width: usize,
-        height: usize,
-        bit_depth: u8,
-        chroma_bit_depth: u8,
-        chroma_shift_w: u32,
-        chroma_shift_h: u32,
-    ) -> Self {
-        let cw = width.div_ceil(1 << chroma_shift_w);
-        let ch = height.div_ceil(1 << chroma_shift_h);
+    /// An all-black canvas, used as the target for grid assembly, with the
+    /// bit depths and chroma layout of `tile` (one of the tiles that are
+    /// blitted in).
+    pub fn black_like(width: usize, height: usize, tile: &YuvImage) -> Self {
+        let (cw, ch) = chroma_plane_size(width, height, tile.chroma_layout());
         // Black in YCbCr is Y=0 (or 16 in limited range — irrelevant, every
         // canvas pixel gets overwritten by a tile), Cb=Cr=half scale.
-        let half = 1u16 << (chroma_bit_depth - 1);
+        let half = 1u16 << (tile.chroma_bit_depth - 1);
         YuvImage {
             width,
             height,
-            bit_depth,
-            chroma_bit_depth,
-            chroma_shift_w,
-            chroma_shift_h,
+            bit_depth: tile.bit_depth,
+            chroma_bit_depth: tile.chroma_bit_depth,
+            chroma_shift_w: tile.chroma_shift_w,
+            chroma_shift_h: tile.chroma_shift_h,
+            monochrome: tile.monochrome,
             y: vec![0; width * height],
             u: vec![half; cw * ch],
             v: vec![half; cw * ch],
@@ -224,11 +248,12 @@ impl YuvImage {
                 "chroma bit depth {chroma_bit_depth}"
             )));
         }
-        let (chroma_shift_w, chroma_shift_h) = chroma_shifts(frame.chroma_format_idc)?;
+        let layout = chroma_layout(frame.chroma_format_idc)?;
+        let (monochrome, chroma_shift_w, chroma_shift_h) = layout;
         let width = frame.width as usize;
         let height = frame.height as usize;
-        let cw = width.div_ceil(1 << chroma_shift_w);
-        let ch = height.div_ceil(1 << chroma_shift_h);
+        // Monochrome frames come with empty chroma planes.
+        let (cw, ch) = chroma_plane_size(width, height, layout);
         let widen = |plane: &rust_h265::PixelData,
                      expect: usize,
                      name: &str|
@@ -252,6 +277,7 @@ impl YuvImage {
             chroma_bit_depth,
             chroma_shift_w,
             chroma_shift_h,
+            monochrome,
             y: widen(&frame.y, width * height, "luma")?,
             u: widen(&frame.u, cw * ch, "Cb")?,
             v: widen(&frame.v, cw * ch, "Cr")?,
@@ -264,8 +290,7 @@ impl YuvImage {
     /// grid tiling guarantees this for every sane file (tile offsets are
     /// multiples of the tile size).
     pub fn blit(&mut self, tile: &YuvImage, x: usize, y: usize) -> Result<(), HeifError> {
-        if tile.chroma_shift_w != self.chroma_shift_w || tile.chroma_shift_h != self.chroma_shift_h
-        {
+        if tile.chroma_layout() != self.chroma_layout() {
             return Err(HeifError::Invalid(
                 "grid tiles with mixed chroma formats".into(),
             ));
@@ -277,7 +302,9 @@ impl YuvImage {
                 "grid tiles at offsets that misalign the chroma grid".into(),
             ));
         }
-        if tile.bit_depth != self.bit_depth || tile.chroma_bit_depth != self.chroma_bit_depth {
+        if tile.bit_depth != self.bit_depth
+            || (!self.monochrome && tile.chroma_bit_depth != self.chroma_bit_depth)
+        {
             return Err(HeifError::Invalid(
                 "grid tiles with mixed bit depths".into(),
             ));
@@ -290,7 +317,7 @@ impl YuvImage {
             let dst_start = (y + row) * self.width + x;
             self.y[dst_start..dst_start + copy_w].copy_from_slice(src);
         }
-        // Chroma rows (both planes share geometry).
+        // Chroma rows (both planes share geometry; none when monochrome).
         let (xc, yc) = (x >> self.chroma_shift_w, y >> self.chroma_shift_h);
         let (scw, dcw) = (tile.chroma_width(), self.chroma_width());
         let copy_cw = scw.min(dcw.saturating_sub(xc));
@@ -454,11 +481,37 @@ fn primaries_to_srgb_matrix(primaries: u16) -> Option<[[f32; 3]; 3]> {
     }
 }
 
+/// Convert a monochrome image to interleaved RGB: every pixel is the grey
+/// R' = G' = B' = Y', after range expansion.
+///
+/// Nothing else in the colour description applies. With no colour
+/// difference every matrix gives that grey, and a grey stays the same grey
+/// under the gamut conversions, whose primaries all share the D65 white.
+fn gray_to_rgb(img: &YuvImage, nclx: &Nclx) -> RgbBuffer {
+    let (y_off, y_span) = if nclx.full_range {
+        (0.0, ((1u32 << img.bit_depth) - 1) as f32)
+    } else {
+        let scale = (1u32 << (img.bit_depth - 8)) as f32;
+        (16.0 * scale, 219.0 * scale)
+    };
+    let level = |sample: u16| ((f32::from(sample) - y_off) / y_span).clamp(0.0, 1.0);
+    if img.bit_depth == 8 {
+        let gray = |&sample: &u16| [(level(sample) * 255.0 + 0.5) as u8; 3];
+        RgbBuffer::Rgb8(img.y.iter().flat_map(gray).collect())
+    } else {
+        let gray = |&sample: &u16| [(level(sample) * 65535.0 + 0.5) as u16; 3];
+        RgbBuffer::Rgb16(img.y.iter().flat_map(gray).collect())
+    }
+}
+
 /// Convert a YUV image to interleaved RGB, applying the nclx description.
 ///
 /// Row-parallel across available cores — a 12-megapixel conversion is a
 /// few hundred milliseconds single-threaded, which is worth splitting.
 pub fn yuv_to_rgb(img: &YuvImage, nclx: &Nclx) -> RgbBuffer {
+    if img.monochrome {
+        return gray_to_rgb(img, nclx);
+    }
     let matrix = matrix(nclx.matrix, nclx.primaries);
     let primaries_matrix = primaries_to_srgb_matrix(nclx.primaries);
     let srgb = SrgbTables::get();

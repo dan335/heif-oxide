@@ -3,7 +3,7 @@
 //! plane values) wrapped into HEIC containers by `test_builder`.
 
 use super::*;
-use crate::alpha::decode_alpha_plane;
+use crate::alpha::{decode_alpha_plane, find_alpha_item};
 use crate::test_builder as tb;
 use crate::{boxes, hevc};
 
@@ -1027,24 +1027,26 @@ fn matches_libheif_on_its_grid_file() {
     assert!(thumbnail.width < thumbnail.height, "thumbnail not rotated");
 }
 
-/// A libheif-written 10-bit file with alpha: colour matches libheif at
-/// 16 bits. Its alpha is monochrome (4:0:0), which rust_h265 cannot decode,
-/// so the image comes back without it; the metadata still reports it.
+/// A libheif-written 10-bit file with alpha, which libheif codes as a
+/// monochrome (4:0:0) picture: colour and alpha match libheif at 16 bits.
 #[test]
 fn matches_libheif_on_its_ten_bit_file() {
     let file = libheif_file("libheif_10bit_alpha");
     let (width, height, reference) = libheif_reference("libheif_10bit_alpha", 4, 2);
     let image = decode_bytes(&file).expect("decode");
     assert_eq!((image.width, image.height), (width, height));
-    let Pixels::Rgb16(buf) = &image.pixels else {
-        panic!("expected Rgb16 (monochrome alpha is not decodable)");
+    let Pixels::Rgba16(buf) = &image.pixels else {
+        panic!("expected Rgba16");
     };
     for ((x, y), expected) in reference_positions(width, height).zip(&reference) {
-        let i = ((y * width + x) * 3) as usize;
-        for c in 0..3 {
+        let i = ((y * width + x) * 4) as usize;
+        for c in 0..4 {
+            // Colour differs by chroma upsampling. Alpha is the same
+            // decoded sample, widened to 16 bits a little differently.
+            let tolerance = if c < 3 { 3 * 257 } else { 64 };
             let diff = (i64::from(buf[i + c]) - i64::from(expected[c])).abs();
             assert!(
-                diff <= 3 * 257,
+                diff <= tolerance,
                 "({x}, {y}) channel {c}: {} vs libheif {}",
                 buf[i + c],
                 expected[c]
@@ -1055,6 +1057,175 @@ fn matches_libheif_on_its_ten_bit_file() {
     let metadata = read_metadata(&file).expect("metadata");
     assert_eq!(metadata.bit_depth, 10);
     assert!(metadata.has_alpha);
+}
+
+/// The alpha picture of the libheif 10-bit fixture as an `hvc1` item of its
+/// own, with `props` after its hvcC: a monochrome (4:0:0) 10-bit 96x64
+/// codestream holding a gradient from 0 on the left to full scale on the
+/// right.
+fn monochrome_item(id: u32, props: Props) -> TestItem {
+    let file = libheif_file("libheif_10bit_alpha");
+    let container = boxes::parse(&file).expect("parse");
+    let alpha = find_alpha_item(&container, container.primary_item).expect("alpha item");
+    let record = container.hvcc(alpha).expect("hvcC");
+    let sps = hevc::parse_hvcc(record)
+        .expect("parse hvcC")
+        .sps()
+        .expect("SPS");
+    assert_eq!(
+        (
+            sps.chroma_format_idc,
+            sps.bit_depth_luma,
+            sps.width,
+            sps.height
+        ),
+        (0, 10, 96, 64)
+    );
+    let mut all = vec![(true, tb::plain_box(b"hvcC", record))];
+    all.extend(props);
+    TestItem {
+        id,
+        item_type: *b"hvc1",
+        payload: container.item_payload(alpha).expect("payload"),
+        props: all,
+    }
+}
+
+/// libheif's decode of that gradient (the fixture's alpha channel) at
+/// `(x, y)`, which must be one of the reference positions.
+fn monochrome_reference(x: u32, y: u32) -> i64 {
+    let (width, _, reference) = libheif_reference("libheif_10bit_alpha", 4, 2);
+    i64::from(reference[((y / 4) * width.div_ceil(4) + x / 4) as usize][3])
+}
+
+/// Full-range nclx, so that a grey level is the luma sample scaled to 16
+/// bits, as alpha is.
+fn nclx_full_range() -> Vec<u8> {
+    tb::colr_nclx(1, 13, 6, true)
+}
+
+/// A monochrome picture as the image itself decodes to grey.
+#[test]
+fn decodes_monochrome_picture() {
+    let item = monochrome_item(1, vec![(false, nclx_full_range())]);
+    let file = tb::make_heic(&[item], 1, &[]);
+    let image = decode_bytes(&file).expect("decode");
+    assert_eq!((image.width, image.height), (96, 64));
+    let Pixels::Rgb16(buf) = &image.pixels else {
+        panic!("expected Rgb16");
+    };
+    for (x, y) in reference_positions(96, 64) {
+        let p = &buf[((y * 96 + x) * 3) as usize..][..3];
+        assert!(
+            p[0] == p[1] && p[1] == p[2],
+            "({x}, {y}): {p:?} is not grey"
+        );
+        let expected = monochrome_reference(x, y);
+        assert!(
+            (i64::from(p[0]) - expected).abs() <= 64,
+            "({x}, {y}): {} vs libheif {expected}",
+            p[0]
+        );
+    }
+    // The gradient really is one: dark on the left, light on the right.
+    assert!(buf[0] < 2000 && buf[95 * 3] > 63000);
+
+    let metadata = read_metadata(&file).expect("metadata");
+    assert_eq!((metadata.width, metadata.height), (96, 64));
+    assert_eq!(metadata.bit_depth, 10);
+    assert!(!metadata.has_alpha);
+}
+
+/// With no nclx box the monochrome picture's range comes from its SPS VUI
+/// or the limited-range default, as for colour: it still decodes to grey.
+#[test]
+fn decodes_monochrome_picture_without_nclx() {
+    let file = tb::make_heic(&[monochrome_item(1, vec![])], 1, &[]);
+    let image = decode_bytes(&file).expect("decode");
+    let Pixels::Rgb16(buf) = &image.pixels else {
+        panic!("expected Rgb16");
+    };
+    assert_eq!(buf.len(), 96 * 64 * 3);
+    assert!(buf
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .all(|p| p[0] == p[1] && p[1] == p[2]));
+    assert!(buf[0] < 2000 && buf[95 * 3] > 63000);
+}
+
+/// A grid of monochrome tiles assembles on a canvas without chroma and is
+/// cropped like any other.
+#[test]
+fn decodes_monochrome_grid() {
+    let items = [
+        TestItem::grid(
+            1,
+            (1, 2),
+            (150, 60),
+            vec![(false, tb::ispe(150, 60)), (false, nclx_full_range())],
+        ),
+        monochrome_item(2, vec![(false, tb::ispe(96, 64))]),
+        monochrome_item(3, vec![(false, tb::ispe(96, 64))]),
+    ];
+    let file = tb::make_heic(&items, 1, &[(*b"dimg", 1, vec![2, 3])]);
+    let image = decode_bytes(&file).expect("decode");
+    assert_eq!((image.width, image.height), (150, 60));
+    let Pixels::Rgb16(buf) = &image.pixels else {
+        panic!("expected Rgb16");
+    };
+    let grey = |x: u32, y: u32| {
+        let p = &buf[((y * 150 + x) * 3) as usize..][..3];
+        assert!(
+            p[0] == p[1] && p[1] == p[2],
+            "({x}, {y}): {p:?} is not grey"
+        );
+        i64::from(p[0])
+    };
+    for (x, y) in reference_positions(96, 60) {
+        let expected = monochrome_reference(x, y);
+        assert!((grey(x, y) - expected).abs() <= 64, "({x}, {y})");
+        // The second tile repeats the gradient, as far as the crop shows it.
+        if x + 96 < 150 {
+            assert_eq!(grey(x + 96, y), grey(x, y), "({x}, {y})");
+        }
+    }
+}
+
+/// An 8-bit picture takes a 10-bit monochrome alpha, scaled to 8 bits.
+#[test]
+fn decodes_monochrome_alpha_at_another_bit_depth() {
+    let aux = (
+        false,
+        tb::full_box(b"auxC", 0, 0, b"urn:mpeg:hevc:2015:auxid:1\0"),
+    );
+    let items = [
+        TestItem::grid(
+            1,
+            (1, 2),
+            (96, 64),
+            vec![(false, tb::ispe(96, 64)), (false, nclx_601())],
+        ),
+        TestItem::coded(2, "flat_red_64", vec![]),
+        TestItem::coded(3, "flat_red_64", vec![]),
+        monochrome_item(4, vec![aux]),
+    ];
+    let refs = [(*b"dimg", 1, vec![2, 3]), (*b"auxl", 4, vec![1])];
+    let image = decode_bytes(&tb::make_heic(&items, 1, &refs)).expect("decode");
+    assert_eq!((image.width, image.height), (96, 64));
+    let Pixels::Rgba8(buf) = &image.pixels else {
+        panic!("expected Rgba8");
+    };
+    for (x, y) in reference_positions(96, 64) {
+        let p = &buf[((y * 96 + x) * 4) as usize..][..4];
+        assert!((i16::from(p[0]) - 254).abs() <= 1 && p[1] <= 1 && p[2] <= 1);
+        let expected = monochrome_reference(x, y) >> 8;
+        assert!(
+            (i64::from(p[3]) - expected).abs() <= 1,
+            "({x}, {y}): alpha {} vs libheif {expected}",
+            p[3]
+        );
+    }
 }
 
 /// A 10-bit picture with an 8-bit 4:2:0 alpha comes out as Rgba16, alpha

@@ -42,12 +42,12 @@
 //! ## Limitations
 //!
 //! - Decode only — there is no pure-Rust HEVC encoder to pair with.
-//! - Pictures are decoded from 4:2:0 and 4:4:4 HEVC (some edited iPhone
-//!   photos are 4:4:4); 4:2:2 streams are rejected with a clear error.
-//! - Alpha auxiliary images are decoded when they are 4:2:0- or 4:4:4-coded;
-//!   the more common monochrome (4:0:0) alpha is skipped (the underlying
-//!   HEVC decoder does not support monochrome), yielding an image without
-//!   alpha.
+//! - Pictures are decoded from 4:2:0, 4:4:4 and monochrome (4:0:0) HEVC
+//!   (some edited iPhone photos are 4:4:4; monochrome comes out as grey
+//!   RGB); 4:2:2 streams are rejected with a clear error.
+//! - An alpha auxiliary image that cannot be decoded (a 4:2:2 stream,
+//!   another codec, a size that does not match the image) is skipped,
+//!   yielding an image without alpha.
 //! - AVIF (`av01` payloads) and JPEG-in-HEIF are rejected with a clear
 //!   error, as are protected items and externally-referenced data.
 //! - HDR transfer functions (PQ/HLG) are not tone-mapped; wide-gamut
