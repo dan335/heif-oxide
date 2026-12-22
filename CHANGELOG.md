@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-22
+
+No API changes: upgrading means changing `heif-oxide = "0.3"` to `"0.4"`.
+The minor version marks a change in decoded output for files with
+monochrome alpha, which is most files that have alpha: they now come back
+with their alpha channel. Their colour, and files without alpha, decode
+as in 0.3.0.
 
 ### Added
 
