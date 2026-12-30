@@ -141,6 +141,12 @@ decode path against tiny losslessly-encoded x265 fixtures (committed under
 `testdata/`, generated from flat frames with exactly known plane values —
 see `src/lib_tests.rs`).
 
+It also decodes files written by libheif (a cropped, rotated grid with a
+thumbnail, and a 10-bit picture with monochrome alpha) and compares the
+pixels with libheif's own decode, within a small tolerance. The references
+are committed, so the tests don't need libheif;
+`testdata/make_libheif_fixtures.py` regenerates them.
+
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md).
